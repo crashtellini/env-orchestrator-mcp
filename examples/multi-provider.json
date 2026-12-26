@@ -1,0 +1,65 @@
+{
+  "slug": "example-app",
+  "repository": "example/example-app",
+  "repository_root": "/absolute/path/to/example-app",
+  "vercel": {
+    "project_id": "prj_example",
+    "team_id": "team_example"
+  },
+  "supabase": {
+    "project_refs": {
+      "preview": "aaaaaaaaaaaaaaaaaaaa",
+      "production": "bbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "github": {
+    "environments": {
+      "preview": "staging"
+    },
+    "allow_nonatomic_create": true
+  },
+  "cloudflare": {
+    "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "workers": {
+      "preview": "example-app-preview"
+    },
+    "allow_nonatomic_create": true,
+    "allow_worker_release": true
+  },
+  "deployment": {
+    "branch": "staging",
+    "allow_preview": true,
+    "health_path": "/health"
+  },
+  "auto_create": ["preview"],
+  "variables": [
+    {
+      "name": "CRON_SECRET",
+      "environments": ["preview"],
+      "source": "generated",
+      "classification": "secret",
+      "destinations": ["vercel", "github", "cloudflare"]
+    },
+    {
+      "name": "NEXT_PUBLIC_SUPABASE_URL",
+      "environments": ["preview"],
+      "source": "supabase_url",
+      "classification": "public",
+      "destinations": ["vercel", "github"]
+    },
+    {
+      "name": "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
+      "environments": ["preview"],
+      "source": "supabase_publishable",
+      "classification": "public",
+      "destinations": ["vercel", "github"]
+    },
+    {
+      "name": "SUPABASE_SECRET_KEY",
+      "environments": ["preview"],
+      "source": "supabase_secret",
+      "classification": "secret",
+      "destinations": ["vercel", "cloudflare"]
+    }
+  ]
+}

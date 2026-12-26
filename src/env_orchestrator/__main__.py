@@ -8,6 +8,8 @@ import sys
 from .policy import load_manifest, PROJECT, valid_env, PolicyError
 from .vault import Vault, VaultError, private_dir, check_private_file, mac_keychain_key
 from .server import build_server
+from .onboarding import draft, write_amendment, codex_config
+from .dashboard import run_dashboard
 
 def prompt_secret(label: str) -> str:
     if not sys.stdin.isatty():
@@ -19,23 +21,45 @@ def main():
     parser.add_argument("--state", type=Path, default=Path.home()/".env-orchestrator")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init")
+    d = sub.add_parser("draft")
+    d.add_argument("repository_root", type=Path)
+    d.add_argument("slug")
+    d.add_argument("--project-id")
+    d.add_argument("--team-id")
+    dash = sub.add_parser("dashboard")
+    dash.add_argument("--port", type=int, default=8765)
+    amendment = sub.add_parser("amend")
+    amendment.add_argument("manifest", type=Path)
     enroll = sub.add_parser("register")
     enroll.add_argument("manifest", type=Path)
-    for cmd in ("enroll-token", "enroll-value", "serve"):
+    for cmd in ("enroll-token", "enroll-value", "serve", "mcp-config"):
         p = sub.add_parser(cmd)
         p.add_argument("project")
         if cmd == "enroll-token":
-            p.add_argument("--provider", choices=["vercel", "supabase"], default="vercel")
+            p.add_argument("--provider", choices=["vercel", "supabase", "github", "cloudflare"], default="vercel")
         if cmd == "enroll-value":
             p.add_argument("environment")
             p.add_argument("name")
     args = parser.parse_args()
     try:
+        if args.command == "draft":
+            print(json.dumps(draft(args.repository_root, args.slug, args.project_id, args.team_id), indent=2))
+            return
         state = private_dir(args.state)
         registry = private_dir(state/"projects")
         if args.command == "init":
             Vault(state, mac_keychain_key(state, initialize=True), initialize=True)
             print("Local encrypted vault initialized.")
+            return
+        if args.command == "dashboard":
+            run_dashboard(Vault(state, mac_keychain_key(state)), args.port)
+            return
+        if args.command == "amend":
+            project = load_manifest(args.manifest)
+            if not sys.stdin.isatty() or input(f"Approve additive policy for {project.slug}? Type its slug: ") != project.slug:
+                raise PolicyError("Owner approval required")
+            write_amendment(registry/f"{project.slug}.json", project)
+            print("Policy amended. Restart the project's MCP process.")
             return
         if args.command == "register":
             project = load_manifest(args.manifest)
@@ -54,10 +78,19 @@ def main():
         project = load_manifest(path)
         if project.slug != args.project:
             raise PolicyError("Project mismatch")
+        if args.command == "mcp-config":
+            print(codex_config(project, state))
+            return
         vault = Vault(state, mac_keychain_key(state))
         if args.command == "enroll-token":
+            if args.provider == "vercel" and not (project.project_id or project.provision_name):
+                raise PolicyError("No Vercel integration registered")
             if args.provider == "supabase" and not project.supabase_refs:
                 raise PolicyError("No Supabase integration registered")
+            if args.provider == "github" and not (project.github_environments or project.deploy_branch):
+                raise PolicyError("No GitHub integration registered")
+            if args.provider == "cloudflare" and not project.cloudflare_workers:
+                raise PolicyError("No Cloudflare integration registered")
             vault._write(project.slug, "provider", f"{args.provider.upper()}_TOKEN",
                          prompt_secret(f"{args.provider} management token: "), replace=True)
             print("Provider credential stored.")

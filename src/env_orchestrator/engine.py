@@ -6,21 +6,24 @@ from .supabase import Supabase
 
 ACTIONS = {"create", "generate_and_create", "resolve_and_create"}
 
-def plan(project: Project, vault: Vault, provider: Destination, environment: str) -> dict:
+def plan(project: Project, vault: Vault, provider: Destination, environment: str, *, destination: str = "vercel") -> dict:
     valid_env(environment)
     observed = provider.list()
     items = []
-    for var in project.for_environment(environment):
+    for var in project.for_environment(environment, destination):
         matches = [row for row in observed if row.name == var.name]
         present = any(environment in row.targets and not row.scoped for row in matches)
         ambiguous = any(row.scoped for row in matches)
         local = vault.exists(project.slug, environment, var.name)
+        previous_claim = getattr(provider, "previous_claim", lambda _: None)(var.name)
         if present:
             action = "present_unverified"
         elif ambiguous:
             action = "blocked_scope"
         elif environment not in project.auto_create or environment == "production":
             action = "blocked_policy"
+        elif previous_claim:
+            action = "blocked_previous_write_claim"
         elif local:
             action = "create"
         elif var.source == "generated":
@@ -32,21 +35,23 @@ def plan(project: Project, vault: Vault, provider: Destination, environment: str
         else:
             action = "needs_enrollment"
         items.append({"name": var.name, "source": var.source, "local_present": local, "action": action})
-    return {"project": project.slug, "environment": environment, "items": items}
+    return {"project": project.slug, "environment": environment, "destination": destination, "items": items,
+            **({"write_semantics": "non_atomic_create_intent; external writer race possible"}
+               if destination in {"github", "cloudflare"} else {})}
 
-def sync(project: Project, vault: Vault, provider: Destination, environment: str, *, source: Source | None = None) -> dict:
+def sync(project: Project, vault: Vault, provider: Destination, environment: str, *, source: Source | None = None, destination: str = "vercel") -> dict:
     project.assert_write(environment)
-    current = plan(project, vault, provider, environment)
+    current = plan(project, vault, provider, environment, destination=destination)
     changes = []
     blocked = []
     for item in current["items"]:
         if item["action"] not in ACTIONS:
             continue
         name = item["name"]
-        var = next(v for v in project.for_environment(environment) if v.name == name)
-        # Refresh immediately before creation. No upsert; concurrent writes cannot
-        # overwrite a provider variable. A timeout must be reconciled before retry.
-        fresh = next(i for i in plan(project, vault, provider, environment)["items"] if i["name"] == name)
+        var = next(v for v in project.for_environment(environment, destination) if v.name == name)
+        # Refresh immediately before creation. Non-atomic adapters additionally
+        # use a persistent write claim and require owner opt-in.
+        fresh = next(i for i in plan(project, vault, provider, environment, destination=destination)["items"] if i["name"] == name)
         if fresh["action"] not in ACTIONS:
             continue
         if fresh["action"] == "generate_and_create":
@@ -72,11 +77,11 @@ def sync(project: Project, vault: Vault, provider: Destination, environment: str
             provider.create(var, environment, vault._read(project.slug, environment, name))
         except ProviderError:
             vault.audit(project.slug, environment, name, "create_outcome_uncertain")
-            return {"project": project.slug, "environment": environment, "changes": changes, "blocked": blocked,
+            return {"project": project.slug, "environment": environment, "destination": destination, "changes": changes, "blocked": blocked,
                     "status": "recheck_required", "next_action": "Call plan_environment before retrying"}
         vault.audit(project.slug, environment, name, "create_requested")
         changes.append(name)
-    verified = plan(project, vault, provider, environment)
+    verified = plan(project, vault, provider, environment, destination=destination)
     status = "partial" if any(i["action"] != "present_unverified" for i in verified["items"]) else "present_unverified"
-    return {"project": project.slug, "environment": environment, "changes": changes, "blocked": blocked,
+    return {"project": project.slug, "environment": environment, "destination": destination, "changes": changes, "blocked": blocked,
             "status": status, "verification": verified["items"]}

@@ -53,7 +53,7 @@ class Vercel:
     def create(self, variable: Variable, environment: str, value: str) -> None:
         # Defense in depth: never let a caller bypass project policy.
         self.project.assert_write(environment)
-        if variable not in self.project.for_environment(environment):
+        if variable not in self.project.for_environment(environment, "vercel"):
             raise ProviderError("Variable outside approved manifest")
         private_preview = variable.classification == "secret" and environment == "preview"
         kind = "sensitive" if private_preview else "encrypted"

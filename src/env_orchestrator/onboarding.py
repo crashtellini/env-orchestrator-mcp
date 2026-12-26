@@ -1,0 +1,84 @@
+"""Local owner tools: safe draft generation, additive policy amendment, MCP config."""
+import json
+import fcntl
+import os
+from pathlib import Path
+import tempfile
+import sys
+from .discovery import git, github_repo, discover
+from .policy import Project, PUBLIC_PREFIXES, PROJECT, parse_manifest, PolicyError, load_manifest
+from .vault import check_private_file
+
+
+def draft(root: Path, slug: str, project_id: str | None = None, team_id: str | None = None):
+    root = root.resolve(strict=True)
+    origins = git(root, "config", "--local", "--get-all", "remote.origin.url").splitlines()
+    repo = github_repo(origins[0]) if len(origins) == 1 else None
+    if not repo or not PROJECT.fullmatch(slug):
+        raise PolicyError("Use a canonical GitHub checkout and valid slug")
+    # The draft deliberately cannot register until an actual Vercel ID is
+    # supplied. All writes are disabled and no credential sources are guessed.
+    model = Project(slug, repo, None, None, frozenset(), (), repository_root=str(root))
+    names = discover(model)["names"]
+    return {
+        "slug": slug, "repository": repo, "repository_root": str(root),
+        "vercel": {"project_id": project_id or "REPLACE_WITH_PROJECT_ID", "team_id": team_id},
+        "auto_create": [],
+        "variables": [{"name": n, "environments": ["preview"], "source": "vault",
+                       "classification": "public" if n.startswith(PUBLIC_PREFIXES) else "secret"}
+                      for n in names],
+    }
+
+
+def additive_amend(old, new):
+    # Scope/credential coordinates already enrolled cannot be redirected.
+    for name in ("slug", "repository", "project_id", "team_id", "provision_name", "repository_root",
+                 "cloudflare_account", "deploy_branch", "health_path"):
+        a, b = getattr(old, name), getattr(new, name)
+        if a != b and not (name in {"repository_root", "cloudflare_account", "deploy_branch", "health_path"} and a is None):
+            raise PolicyError("Existing identity or scope cannot change")
+    for field in ("supabase_refs", "github_environments", "cloudflare_workers"):
+        if not set(getattr(old, field)) <= set(getattr(new, field)):
+            raise PolicyError("Existing provider scope cannot change")
+    if not old.auto_create <= new.auto_create:
+        raise PolicyError("Amendment must be additive; stop server before revoking policy")
+    new_vars = {v.name: v for v in new.variables}
+    for v in old.variables:
+        nv = new_vars.get(v.name)
+        if (nv is None or (nv.source, nv.classification, nv.environments, nv.source_key_ids) !=
+                (v.source, v.classification, v.environments, v.source_key_ids) or not v.destinations <= nv.destinations):
+            raise PolicyError("Existing variable coordinates or source cannot change")
+    return new
+
+
+def write_amendment(target, candidate):
+    lock = target.parent / ".amend.lock"
+    lock_fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        check_private_file(lock)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        check_private_file(target)
+        old = load_manifest(target)
+        approved = additive_amend(old, candidate)
+        fd, temp = tempfile.mkstemp(prefix=".amend-", dir=target.parent)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(approved.to_manifest(), f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            # Existing policy must be unchanged after approval.
+            check_private_file(target)
+            if load_manifest(target) != old:
+                raise PolicyError("Registered policy changed during amendment")
+            os.replace(temp, target)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+    finally:
+        os.close(lock_fd)
+
+def codex_config(project, state):
+    # TOML-compatible JSON string literals; no credentials in the config.
+    name = "env-" + project.slug
+    args = ["-m", "env_orchestrator", "--state", str(state.resolve()), "serve", project.slug]
+    return f"[mcp_servers.{name}]\ncommand = {json.dumps(sys.executable)}\nargs = {json.dumps(args)}\n"

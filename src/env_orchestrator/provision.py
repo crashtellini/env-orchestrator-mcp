@@ -74,7 +74,7 @@ def effective_project(project, vault):
 
 def provisioning_status(project, vault):
     if not project.provision_name:
-        return {"state": "existing_project", "project_id": project.project_id}
+        return {"state": "existing_project" if project.project_id else "not_enrolled", "project_id": project.project_id}
     state, pid = binding(project, vault)
     return {"state": state, "name": project.provision_name,
             "team_id": project.team_id, "project_id": pid}

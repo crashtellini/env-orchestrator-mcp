@@ -15,6 +15,12 @@ KEY_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 PUBLIC_PREFIXES = ("NEXT_PUBLIC_", "VITE_", "PUBLIC_", "REACT_APP_", "EXPO_PUBLIC_", "NUXT_PUBLIC_", "GATSBY_", "SVELTE_PUBLIC_")
 SUPABASE_SOURCES = frozenset({"supabase_url", "supabase_publishable", "supabase_secret"})
 SOURCES = frozenset({"vault", "generated"}) | SUPABASE_SOURCES
+DESTINATIONS = frozenset({"vercel", "github", "cloudflare"})
+SCOPE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
+WORKER_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+ACCOUNT_ID = re.compile(r"^[a-f0-9]{32}$")
+BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_/-]{0,127}$")
+HEALTH_PATH = re.compile(r"^/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]*$")
 
 class PolicyError(ValueError):
     pass
@@ -31,6 +37,7 @@ class Variable:
     source: str
     classification: str
     source_key_ids: tuple[tuple[str, str], ...] = ()
+    destinations: frozenset[str] = frozenset({"vercel"})
 
     def key_id(self, environment: str) -> str | None:
         return dict(self.source_key_ids).get(environment)
@@ -46,10 +53,30 @@ class Project:
     supabase_refs: tuple[tuple[str, str], ...] = ()
     provision_name: str | None = None
     repository_root: str | None = None
+    github_environments: tuple[tuple[str, str], ...] = ()
+    cloudflare_account: str | None = None
+    cloudflare_workers: tuple[tuple[str, str], ...] = ()
+    deploy_branch: str | None = None
+    health_path: str | None = None
 
-    def for_environment(self, environment: str) -> tuple[Variable, ...]:
+    def for_environment(self, environment: str, destination: str | None = None) -> tuple[Variable, ...]:
         valid_env(environment)
-        return tuple(v for v in self.variables if environment in v.environments)
+        return tuple(v for v in self.variables if environment in v.environments and (destination is None or destination in v.destinations))
+
+    def scope(self, destination: str, environment: str) -> str:
+        valid_env(environment)
+        if destination == "github":
+            scope = dict(self.github_environments).get(environment)
+        elif destination == "cloudflare":
+            scope = dict(self.cloudflare_workers).get(environment)
+        else:
+            raise PolicyError("Unknown scoped destination")
+        if not scope:
+            raise PolicyError("Destination environment not enrolled")
+        return scope
+
+    def destinations_for(self, environment: str) -> tuple[str, ...]:
+        return tuple(sorted({d for v in self.for_environment(environment) for d in v.destinations}))
 
     def supabase_ref(self, environment: str) -> str:
         ref = dict(self.supabase_refs).get(valid_env(environment))
@@ -69,10 +96,13 @@ class Project:
             "variables": [
                 {"name": v.name, "environments": sorted(v.environments),
                  "source": v.source, "classification": v.classification,
-                 **({"source_key_ids": dict(v.source_key_ids)} if v.source_key_ids else {})}
+                 **({"source_key_ids": dict(v.source_key_ids)} if v.source_key_ids else {}),
+                 **({"destinations": sorted(v.destinations)} if v.destinations != {"vercel"} else {})}
                 for v in self.variables
             ],
         }
+        if not self.project_id and not self.provision_name:
+            result.pop("vercel")
         if self.provision_name:
             result["vercel"] = {"team_id": self.team_id, "provision": {
                 "name": self.provision_name, "allow_create": True}}
@@ -80,6 +110,14 @@ class Project:
             result["repository_root"] = self.repository_root
         if self.supabase_refs:
             result["supabase"] = {"project_refs": dict(self.supabase_refs)}
+        if self.github_environments:
+            result["github"] = {"environments": dict(self.github_environments), "allow_nonatomic_create": True}
+        if self.cloudflare_workers:
+            result["cloudflare"] = {"account_id": self.cloudflare_account, "workers": dict(self.cloudflare_workers),
+                                    "allow_nonatomic_create": True, "allow_worker_release": True}
+        if self.deploy_branch:
+            result["deployment"] = {"branch": self.deploy_branch, "allow_preview": True,
+                                    **({"health_path": self.health_path} if self.health_path else {})}
         return result
 
 def _only(obj: dict, keys: set[str]) -> None:
@@ -94,11 +132,21 @@ def _environments(value) -> frozenset[str]:
         raise PolicyError("Unknown environment")
     return result
 
+def _scopes(raw, regex):
+    _only(raw, set(WRITABLE))
+    if not raw or any(not isinstance(v, str) or not regex.fullmatch(v) for v in raw.values()):
+        raise PolicyError("Use exact isolated non-production resource names")
+    if len(set(v.lower() for v in raw.values())) != len(raw):
+        raise PolicyError("Destination environments must have separate resource names")
+    if any(v.lower() in {"production", "prod", "main", "master"} for v in raw.values()):
+        raise PolicyError("Production-like destination names are disallowed")
+    return tuple(sorted(raw.items()))
+
 def parse_manifest(obj: dict) -> Project:
-    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "auto_create", "variables"})
+    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "deployment", "auto_create", "variables"})
     try:
-        slug, repository, target = obj["slug"], obj["repository"], obj["vercel"]
-        if not PROJECT.fullmatch(slug) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        slug, repository, target = obj["slug"], obj["repository"], obj.get("vercel", {})
+        if not PROJECT.fullmatch(slug) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository) or repository.split("/")[1] in {".", ".."}:
             raise PolicyError("Invalid project slug or repository")
         _only(target, {"project_id", "team_id", "provision"})
         pid, tid = target.get("project_id"), target.get("team_id")
@@ -112,7 +160,7 @@ def parse_manifest(obj: dict) -> Project:
                     or not PROJECT.fullmatch(provision["name"])):
                 raise PolicyError("Provisioning requires an exact project name, team and explicit opt-in")
             provision_name = provision["name"]
-        elif not PROJECT_ID.fullmatch(pid):
+        elif "vercel" in obj and not PROJECT_ID.fullmatch(pid):
             raise PolicyError("Explicit Vercel project ID required")
         root = obj.get("repository_root")
         if root is not None and (not isinstance(root, str) or not Path(root).is_absolute() or
@@ -129,10 +177,37 @@ def parse_manifest(obj: dict) -> Project:
             raise PolicyError("Use exact hosted Supabase project refs")
         if refs.get("production") and any(refs.get(e) == refs["production"] for e in WRITABLE):
             raise PolicyError("Production Supabase project cannot also back non-production")
+        github, cloudflare = obj.get("github", {}), obj.get("cloudflare", {})
+        gh_envs, cf_workers, cf_account = (), (), None
+        if "github" in obj:
+            _only(github, {"environments", "allow_nonatomic_create"})
+            if github.get("allow_nonatomic_create") is not True:
+                raise PolicyError("GitHub requires explicit non-atomic create opt-in")
+            gh_envs = _scopes(github["environments"], SCOPE_NAME)
+        if "cloudflare" in obj:
+            _only(cloudflare, {"account_id", "workers", "allow_nonatomic_create", "allow_worker_release"})
+            if cloudflare.get("allow_nonatomic_create") is not True or cloudflare.get("allow_worker_release") is not True:
+                raise PolicyError("Cloudflare requires non-atomic create and Worker release opt-in")
+            cf_account = cloudflare["account_id"]
+            if not ACCOUNT_ID.fullmatch(cf_account):
+                raise PolicyError("Invalid Cloudflare account ID")
+            cf_workers = _scopes(cloudflare["workers"], WORKER_NAME)
+        deploy_branch, health_path = None, None
+        if "deployment" in obj:
+            deploy = obj["deployment"]
+            _only(deploy, {"branch", "allow_preview", "health_path"})
+            deploy_branch, health_path = deploy["branch"], deploy.get("health_path")
+            if (deploy.get("allow_preview") is not True or not pid or not tid or "preview" not in auto
+                    or not BRANCH.fullmatch(deploy_branch) or ".." in deploy_branch
+                    or "//" in deploy_branch or deploy_branch.endswith("/")
+                    or deploy_branch.lower() in {"main", "master", "production", "prod"}):
+                raise PolicyError("Preview deployment requires existing team project, preview permission and exact non-production branch")
+            if health_path is not None and not HEALTH_PATH.fullmatch(health_path):
+                raise PolicyError("Health path must be a simple absolute URL path")
         variables = []
         names = set()
         for raw in obj["variables"]:
-            _only(raw, {"name", "environments", "source", "classification", "source_key_ids"})
+            _only(raw, {"name", "environments", "source", "classification", "source_key_ids", "destinations"})
             name = raw["name"]
             if not NAME.fullmatch(name) or name in names:
                 raise PolicyError("Invalid or duplicate variable name")
@@ -153,8 +228,23 @@ def parse_manifest(obj: dict) -> Project:
                 raise PolicyError("Key IDs apply only to Supabase key sources")
             if any(not KEY_ID.fullmatch(key_id) for key_id in key_ids.values()):
                 raise PolicyError("Invalid key ID")
-            variables.append(Variable(name, envs, source, classification, tuple(sorted(key_ids.items()))))
-        return Project(slug, repository, pid, tid, auto, tuple(variables), tuple(sorted(refs.items())), provision_name, root)
+            raw_destinations = raw.get("destinations", ["vercel"])
+            if not isinstance(raw_destinations, list) or any(not isinstance(d, str) for d in raw_destinations):
+                raise PolicyError("Destinations must be a list")
+            destinations = frozenset(raw_destinations)
+            if not destinations or destinations - DESTINATIONS:
+                raise PolicyError("Unknown or empty destination list")
+            if "vercel" in destinations and not (pid or provision_name):
+                raise PolicyError("Vercel destination requires an enrolled project")
+            if "github" in destinations and (envs - dict(gh_envs).keys() or
+                    not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) or name.startswith("GITHUB_")):
+                raise PolicyError("GitHub secret requires uppercase name and enrolled non-production environment")
+            if "cloudflare" in destinations and (envs - dict(cf_workers).keys() or classification != "secret"):
+                raise PolicyError("Cloudflare destination requires a secret in an enrolled Worker")
+            variables.append(Variable(name, envs, source, classification, tuple(sorted(key_ids.items())), destinations))
+        if not (pid or provision_name or gh_envs or cf_workers):
+            raise PolicyError("At least one destination must be enrolled")
+        return Project(slug, repository, pid, tid, auto, tuple(variables), tuple(sorted(refs.items())), provision_name, root, gh_envs, cf_account, cf_workers, deploy_branch, health_path)
     except (KeyError, TypeError):
         raise PolicyError("Invalid project manifest") from None
 

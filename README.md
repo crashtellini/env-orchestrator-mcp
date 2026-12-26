@@ -4,7 +4,12 @@
 
 Manage environment-variable dependencies with a project-scoped MCP server. It
 uses provider APIs directly, fills missing variables in pre-authorized
-environments, and never exposes their values as MCP outputs.
+environments, and never exposes their values as MCP outputs. A single project
+policy can connect Supabase credential sources, Vercel, GitHub Actions
+environment secrets, and isolated Cloudflare Workers. It can also initiate and
+verify a Vercel preview build from an explicitly enrolled GitHub branch.
+
+**v0.4.0 · Pre-1.0 · macOS owner setup · Network-free tests**
 
 ## What works today
 
@@ -13,15 +18,20 @@ environments, and never exposes their values as MCP outputs.
 | Project-scoped MCP server (stdio) | Implemented |
 | Owner-enrolled project and environment allowlists | Implemented |
 | AES-256-GCM encrypted SQLite vault, macOS Keychain master key | Implemented |
-| Dry-run metadata inventory and create-only reconciliation | Implemented |
+| Dry-run metadata inventory and missing-only reconciliation | Implemented |
 | Automatically generate declared private secrets | Implemented |
 | Vercel direct REST integration | Implemented; mocked tests, not live-verified |
 | Audit events without credential values | Implemented |
 | Supabase → Vercel credential resolution | Implemented; mocked tests, not live-verified |
 | Repository-aware static variable discovery | Implemented; local checkout only |
 | Guarded Vercel project creation and verification | Implemented; mocked tests, not live-verified |
-| GitHub / Cloudflare and additional destinations | Roadmap |
-| Rotation, exact drift detection, dashboard, remote hosting | Roadmap |
+| GitHub Actions environment secrets (libsodium sealed box) | Implemented; non-atomic API opt-in; mock-tested |
+| Cloudflare Workers secret bindings | Implemented; isolated Worker/release opt-in; mock-tested |
+| Multi-destination orchestration | Implemented; mock-tested |
+| Vercel preview deployment, receipt, health verification | Implemented; existing linked project; mock-tested |
+| Token-authenticated local dashboard | Implemented; local HTTP auth/inventory tests |
+| Names-only onboarding drafts, additive policy updates, Codex config | Implemented |
+| Production bootstrap, rotation, exact drift detection, remote hosting | Out of scope |
 
 ## Architecture
 
@@ -37,7 +47,13 @@ flowchart TD
     E --- F[macOS Keychain]
     D -->|Resolve approved keys| I[Supabase Management API]
     D -->|HTTPS provider API| G[Vercel]
+    D -->|Sealed box| L[GitHub environment secrets]
+    D -->|Secret binding| M[Cloudflare Workers]
     D --> H[Sanitized audit log]
+    B --> N[Preview deployment and verification]
+    N --> G
+    O[Local dashboard] --> H
+    O --> C
 ```
 
 No provider CLI is required. Discovery uses local Git metadata only. One-time owner enrollment is deliberate; all normal
@@ -70,6 +86,22 @@ Secret values are requested via hidden input and never passed as command-line
 arguments. Register once per project. The registered policy is copied into the
 owner-only state directory; editing the original example does not grant access.
 
+For an existing local checkout, generate a names-only draft instead of typing a
+manifest from scratch. The draft has **no write permissions**, no credential
+values, and deliberately invalid placeholders if actual project IDs are omitted.
+
+```sh
+env-orchestrator draft /absolute/path/to/checkout example-store > ~/private-example-project.json
+```
+
+Review the draft, fill exact provider identifiers and source classifications,
+and explicitly allow only the non-production environments you intend to modify.
+Static discovery is incomplete; independently review required variables.
+Use `env-orchestrator amend ~/private-example-project.json` for owner-approved
+additive updates to an existing registration (e.g. adding a new variable or
+destination). It requires local interactive confirmation and cannot redirect
+existing resource or credential coordinates. Restart that MCP server afterward.
+
 ### Connect a coding agent
 
 Use the absolute executable path from your install. For a standard stdio MCP
@@ -86,8 +118,11 @@ configuration the example in `examples/mcp-config.json` is:
 }
 ```
 
-Configure a separate server entry per project; clients that use a different
-configuration format should register the same command and arguments. The project
+Configure a separate server entry per project. For Codex, generate the
+TOML configuration with `env-orchestrator mcp-config example-store` and paste
+it into your local Codex MCP configuration file. The dashboard can also copy
+the generated configuration. Clients using a different configuration format
+should register the same command and arguments. The project
 cannot be switched by a tool call. Agent tools:
 
 | Tool | Behavior |
@@ -96,8 +131,14 @@ cannot be switched by a tool call. Agent tools:
 | `discover_environment()` | Discover static names in an enrolled local repository |
 | `plan_provision()` | Read-only check of exact preapproved project name |
 | `provision_project()` | Create a bare project once and verify its immutable ID |
-| `plan_environment(environment)` | Remote metadata and local availability; no writes |
-| `sync_environment(environment)` | Create missing approved variables through the API; generate declared secrets if necessary |
+| `plan_environment(environment, destination="vercel")` | Remote metadata and local availability; no writes |
+| `sync_environment(environment, destination="vercel")` | Create missing approved variables at one destination |
+| `plan_all(environment)` | Plan across all declared destinations |
+| `sync_all(environment)` | Resolve and synchronize missing variables across approved destinations |
+| `plan_deployment()` | Verify existing linked project and enrolled preview branch |
+| `deploy_preview()` | Request preview build once per resolved commit, after environment checks |
+| `verify_deployment()` | Poll recorded deployment; optional safe HTTP health check |
+| `orchestrate_preview()` | Preflight, reconcile, deploy, and report/poll the receipt |
 
 Ask your coding agent: **Inspect the preview environment, reconcile any missing
 variables and report what is still blocked.** A local value enrolled for another
@@ -130,7 +171,7 @@ oversized files and nonregular files are skipped. It does not return source
 lines or values. Dynamic references and unsupported languages/frameworks may
 be missed, so discovery is advisory, not a proof of completeness. It never
 extends the variable allowlist. Unknown variables need an owner-enrolled
-policy (currently a fresh registration) before the agent can write them.
+policy amendment before the agent can write them.
 
 ### Cross-platform example: Supabase → Vercel
 
@@ -171,6 +212,95 @@ sequenceDiagram
     M-->>A: Sanitized status and variable names only
 ```
 
+## Multi-provider setup
+
+See [examples/multi-provider.json](examples/multi-provider.json) for a complete
+example. The same locally encrypted source value can be reused across its
+declared destinations **within one project and environment only**. Each
+variable has optional `destinations` (defaults to `["vercel"]`). A GitHub- or
+Cloudflare-only project may omit the Vercel section entirely.
+
+Enroll narrowly scoped API tokens using the owner terminal:
+
+```sh
+env-orchestrator enroll-token example-app --provider vercel
+env-orchestrator enroll-token example-app --provider supabase
+env-orchestrator enroll-token example-app --provider github
+env-orchestrator enroll-token example-app --provider cloudflare
+```
+
+**GitHub:** use a fine-grained token limited to the enrolled repository, with
+Environments read/write for environment secrets and Contents read if deployment
+is enabled. Create the isolated GitHub environment beforehand and confirm it is
+not used by production jobs. GitHub receives a libsodium sealed box encrypted
+to its environment public key. Existing names are not intentionally updated.
+A secret stored here is not automatically exported into workflow environment
+variables; your workflow must reference the corresponding `secrets.NAME`.
+GitHub's PUT endpoint is inherently create-or-update, so explicitly enroll
+`allow_nonatomic_create: true` only if you accept the external-writer race.
+A 204 update response is recorded as an uncertain outcome. Do not run other
+secret writers concurrently.
+
+**Cloudflare:** use a token scoped to the exact account/isolated non-production
+Worker. The Worker must already exist. The adapter stores private
+`secret_text` bindings only; it checks all binding names, including nonsecret
+collisions, using the script settings inventory (currently a documented legacy
+endpoint) and secrets list. The secret PUT can create/release a Worker version
+and can update an existing secret. Both `allow_nonatomic_create` and
+`allow_worker_release` must be explicitly true; never enroll a live Worker.
+If the legacy settings API stops working, the adapter refuses to write.
+
+For either provider, a persistent per-target/per-variable claim prevents
+repeated local operations, and existing names are skipped. It is not an
+atomic remote compare-and-set: external systems can still race between
+inspection and the write. An uncertain or missing previously claimed value
+requires owner review; the orchestrator will not silently retry a PUT.
+No API exists here to retrieve the original remote secret.
+
+References: [GitHub Actions secrets REST API](https://docs.github.com/en/rest/actions/secrets)
+and [Cloudflare Worker secrets API](https://developers.cloudflare.com/api/workers/secrets/methods/update/).
+
+### Autonomous preview deployment
+
+Enroll `deployment.branch` and `allow_preview: true` in an **existing
+team-owned Vercel project with a matching GitHub link and an existing verified
+production deployment**. A first Vercel deployment would be production even
+when preview is requested, so this workflow deliberately blocks it. The branch
+must differ from the project's production branch. The orchestrator uses GitHub
+to resolve that branch, passes the commit to Vercel and checks the returned
+deployment identity, target and commit. A durable receipt deduplicates local
+requests for the same commit.
+
+In your coding agent, say: **Call orchestrate_preview and report the status.
+If a build is in progress, call verify_deployment until terminal. Do not use
+provider CLIs or reveal credentials.**
+
+All declared preview destinations must be present (values remain unverified).
+A build reported READY is provider build readiness, not an application-level
+guarantee. An optional owner-enrolled `health_path` makes a credentialless
+GET request to the verified deployment's `*.vercel.app` host, with redirects
+disabled; only HTTP status is returned. Protected previews may return 401/403.
+This is not a production promotion, Git integration setup, deployment rollback,
+or general arbitrary command runner. New project bootstrap remains an owner
+operation. [Vercel first-deployment behavior](https://vercel.com/docs/deployments/environments).
+
+## Local management dashboard
+
+```sh
+env-orchestrator dashboard
+```
+
+Open the authenticated localhost URL printed by the command. The dashboard
+binds only to 127.0.0.1 and uses a short-lived process capability in the URL
+fragment; the token is removed from the browser location and sent in an
+authorization header. It displays local registered projects, declared
+variables, per-environment local availability, credential enrollment, recent
+operation receipts, audit actions and copyable Codex MCP config. It never
+decrypts values or executes remote mutations. Local owner registration,
+amendment and token enrollment remain interactive terminal operations. The
+dashboard is a read-only management inventory, not a live provider-health
+monitor or remote service.
+
 ## Offline demo
 
 Run an actual MCP-tool invocation backed by mock HTTP providers and an ephemeral
@@ -183,9 +313,11 @@ python -m env_orchestrator.demo
 ## Safety boundaries
 
 * Only owner-enrolled project IDs, team IDs, environment and names can be used.
-* Production is read-only. No delete, upsert, overwrite, rotation or arbitrary
-  provider requests are exposed. Existing variables are **present, unverified**;
-  their values may differ. The orchestrator does not claim equality.
+* Production writes are forbidden. There are no delete, explicit overwrite,
+  rotation, arbitrary provider request or promotion tools. GitHub and Cloudflare
+  use upsert-capable endpoints with explicit owner opt-in and missing-only
+  intent; external-writer races cannot be ruled out. Existing variables are
+  **present, unverified**, not claimed equal.
 * Branch/custom-scoped or ambiguous variables are conservatively blocked.
 * Private preview variables use Vercel's sensitive type; development uses
   encrypted Config because sensitive values are not supported there.
@@ -217,13 +349,14 @@ verify project/environment isolation, production denial, encryption at rest,
 redaction, repeat synchronization, and the MCP tool surface. No live API calls
 or actual secrets are necessary.
 
-## Roadmap
+## Next steps
 
-1. Add GitHub Actions and Cloudflare Workers destinations; optionally provision Supabase projects under explicit budget and account policies.
-2. Add immutable receipts for managed secret versions and explicit rotation.
-3. Expand dependency discovery and add owner-controlled additive policy updates.
-4. Add an owner enrollment dashboard and narrowly scoped remote execution.
-5. Integrate repository linkage, deployment verification and recovery workflows.
+* Live sandbox verification with deliberately scoped provider accounts.
+* Additional credential sources, rotation and explicit recovery/owner revocation.
+* Supabase project provisioning, Git linking, first production deployment and
+  broader deployment targets only under separately designed approval/budget rules.
+* Linux secret-store support, stronger process isolation and remote hosting.
+* More framework-aware discovery and comprehensive app-level deployment tests.
 
 ## License
 

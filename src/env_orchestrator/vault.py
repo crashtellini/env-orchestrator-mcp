@@ -71,6 +71,11 @@ class Vault:
                 project TEXT PRIMARY KEY, team TEXT NOT NULL, name TEXT NOT NULL,
                 state TEXT NOT NULL, provider_id TEXT
             );
+            CREATE TABLE IF NOT EXISTS operations (
+                scope TEXT NOT NULL, operation TEXT NOT NULL, project TEXT NOT NULL,
+                state TEXT NOT NULL, receipt TEXT, timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(scope, operation)
+            );
             CREATE TABLE IF NOT EXISTS audit (
                 id INTEGER PRIMARY KEY, timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
                 project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT NOT NULL,
@@ -117,3 +122,30 @@ class Vault:
         with closing(self._connect()) as db, db:
             db.execute("INSERT INTO audit(project,environment,name,action) VALUES (?,?,?,?)",
                        (project,environment,name,action))
+
+    def claim(self, scope, operation, project):
+        """One durable claim per exact provider target and operation."""
+        with closing(self._connect()) as db, db:
+            cur = db.execute("INSERT INTO operations(scope,operation,project,state) VALUES (?,?,?,'claimed') ON CONFLICT DO NOTHING",
+                             (scope, operation, project))
+            return bool(cur.rowcount)
+
+    def operation(self, scope, operation):
+        with closing(self._connect()) as db:
+            return db.execute("SELECT state,receipt FROM operations WHERE scope=? AND operation=?",
+                              (scope, operation)).fetchone()
+
+    def finish(self, scope, operation, state, receipt=None):
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE operations SET state=?,receipt=? WHERE scope=? AND operation=? AND state='claimed'",
+                       (state, receipt, scope, operation))
+
+    def recent_operations(self, project, limit=30):
+        with closing(self._connect()) as db:
+            return db.execute("SELECT scope,operation,state,receipt,timestamp FROM operations WHERE project=? ORDER BY rowid DESC LIMIT ?",
+                              (project, limit)).fetchall()
+
+    def recent_audit(self, project, limit=20):
+        with closing(self._connect()) as db:
+            return db.execute("SELECT timestamp,environment,name,action FROM audit WHERE project=? ORDER BY id DESC LIMIT ?",
+                              (project, limit)).fetchall()
