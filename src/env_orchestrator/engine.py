@@ -1,0 +1,82 @@
+"""Idempotent create-only reconciliation, never returning a secret value."""
+from .policy import Project, valid_env, SUPABASE_SOURCES
+from .vault import Vault
+from .providers import Destination, Source, ProviderError
+from .supabase import Supabase
+
+ACTIONS = {"create", "generate_and_create", "resolve_and_create"}
+
+def plan(project: Project, vault: Vault, provider: Destination, environment: str) -> dict:
+    valid_env(environment)
+    observed = provider.list()
+    items = []
+    for var in project.for_environment(environment):
+        matches = [row for row in observed if row.name == var.name]
+        present = any(environment in row.targets and not row.scoped for row in matches)
+        ambiguous = any(row.scoped for row in matches)
+        local = vault.exists(project.slug, environment, var.name)
+        if present:
+            action = "present_unverified"
+        elif ambiguous:
+            action = "blocked_scope"
+        elif environment not in project.auto_create or environment == "production":
+            action = "blocked_policy"
+        elif local:
+            action = "create"
+        elif var.source == "generated":
+            action = "generate_and_create"
+        elif var.source in SUPABASE_SOURCES:
+            action = "resolve_and_create" if (
+                var.source == "supabase_url" or vault.exists(project.slug, "provider", "SUPABASE_TOKEN")
+            ) else "needs_source_enrollment"
+        else:
+            action = "needs_enrollment"
+        items.append({"name": var.name, "source": var.source, "local_present": local, "action": action})
+    return {"project": project.slug, "environment": environment, "items": items}
+
+def sync(project: Project, vault: Vault, provider: Destination, environment: str, *, source: Source | None = None) -> dict:
+    project.assert_write(environment)
+    current = plan(project, vault, provider, environment)
+    changes = []
+    blocked = []
+    for item in current["items"]:
+        if item["action"] not in ACTIONS:
+            continue
+        name = item["name"]
+        var = next(v for v in project.for_environment(environment) if v.name == name)
+        # Refresh immediately before creation. No upsert; concurrent writes cannot
+        # overwrite a provider variable. A timeout must be reconciled before retry.
+        fresh = next(i for i in plan(project, vault, provider, environment)["items"] if i["name"] == name)
+        if fresh["action"] not in ACTIONS:
+            continue
+        if fresh["action"] == "generate_and_create":
+            vault.generate_once(project.slug, environment, name)
+        elif fresh["action"] == "resolve_and_create":
+            owned_source = None
+            try:
+                resolver = source
+                if resolver is None:
+                    token = vault._read(project.slug, "provider", "SUPABASE_TOKEN") if var.source != "supabase_url" else None
+                    owned_source = resolver = Supabase(project, token)
+                value = resolver.resolve(var, environment)
+                vault._write(project.slug, environment, name, value)
+                vault.audit(project.slug, environment, name, "source_resolved")
+            except ProviderError:
+                blocked.append({"name": name, "reason": "source_unavailable_or_ambiguous"})
+                vault.audit(project.slug, environment, name, "source_blocked")
+                continue
+            finally:
+                if owned_source is not None:
+                    owned_source.close()
+        try:
+            provider.create(var, environment, vault._read(project.slug, environment, name))
+        except ProviderError:
+            vault.audit(project.slug, environment, name, "create_outcome_uncertain")
+            return {"project": project.slug, "environment": environment, "changes": changes, "blocked": blocked,
+                    "status": "recheck_required", "next_action": "Call plan_environment before retrying"}
+        vault.audit(project.slug, environment, name, "create_requested")
+        changes.append(name)
+    verified = plan(project, vault, provider, environment)
+    status = "partial" if any(i["action"] != "present_unverified" for i in verified["items"]) else "present_unverified"
+    return {"project": project.slug, "environment": environment, "changes": changes, "blocked": blocked,
+            "status": status, "verification": verified["items"]}

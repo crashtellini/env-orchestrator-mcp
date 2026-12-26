@@ -1,0 +1,36 @@
+{
+  "slug": "example-marketplace",
+  "repository": "your-account/example-marketplace",
+  "vercel": {
+    "project_id": "prj_REPLACE",
+    "team_id": "team_REPLACE"
+  },
+  "supabase": {
+    "project_refs": {
+      "development": "aaaaaaaaaaaaaaaaaaaa",
+      "preview": "bbbbbbbbbbbbbbbbbbbb",
+      "production": "cccccccccccccccccccc"
+    }
+  },
+  "auto_create": ["development", "preview"],
+  "variables": [
+    {
+      "name": "NEXT_PUBLIC_SUPABASE_URL",
+      "source": "supabase_url",
+      "classification": "public",
+      "environments": ["development", "preview", "production"]
+    },
+    {
+      "name": "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
+      "source": "supabase_publishable",
+      "classification": "public",
+      "environments": ["development", "preview", "production"]
+    },
+    {
+      "name": "SUPABASE_SECRET_KEY",
+      "source": "supabase_secret",
+      "classification": "secret",
+      "environments": ["development", "preview", "production"]
+    }
+  ]
+}

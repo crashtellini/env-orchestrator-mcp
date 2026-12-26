@@ -1,0 +1,29 @@
+{
+  "slug": "example-store",
+  "repository": "your-account/example-store",
+  "vercel": {
+    "project_id": "prj_REPLACE",
+    "team_id": "team_REPLACE"
+  },
+  "auto_create": ["preview", "development"],
+  "variables": [
+    {
+      "name": "CRON_SECRET",
+      "source": "generated",
+      "classification": "secret",
+      "environments": ["development", "preview"]
+    },
+    {
+      "name": "NEXT_PUBLIC_SUPABASE_URL",
+      "source": "vault",
+      "classification": "public",
+      "environments": ["development", "preview"]
+    },
+    {
+      "name": "SUPABASE_SECRET_KEY",
+      "source": "vault",
+      "classification": "secret",
+      "environments": ["development", "preview", "production"]
+    }
+  ]
+}

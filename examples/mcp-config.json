@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "env-example-store": {
+      "command": "/absolute/path/to/env-orchestrator-mcp/.venv/bin/env-orchestrator",
+      "args": ["serve", "example-store"]
+    }
+  }
+}

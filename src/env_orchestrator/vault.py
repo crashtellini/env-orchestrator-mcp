@@ -1,0 +1,115 @@
+"""AES-256-GCM vault with AAD binding each ciphertext to its coordinates."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import stat
+import sys
+import base64
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+class VaultError(RuntimeError):
+    pass
+
+def private_dir(path: Path) -> Path:
+    path = path.expanduser()
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise VaultError("State directory must be owner-only, not a symlink (chmod 700)")
+    return path
+
+def check_private_file(path: Path) -> None:
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise VaultError("State file must be owner-only and not a symlink")
+
+def mac_keychain_key(state: Path, initialize: bool = False) -> bytes:
+    """Fail closed off macOS or if the OS keychain is unavailable."""
+    if sys.platform != "darwin":
+        raise VaultError("Production key enrollment currently requires macOS Keychain")
+    from keyring.backends.macOS import Keyring
+    ring = Keyring()
+    service = "env-orchestrator-mcp.master-key"
+    account = str(state.resolve())
+    encoded = ring.get_password(service, account)
+    if encoded is None:
+        if not initialize or (state / "vault.sqlite3").exists():
+            raise VaultError("Master key missing; refusing to create or replace it")
+        key = AESGCM.generate_key(bit_length=256)
+        ring.set_password(service, account, base64.b64encode(key).decode("ascii"))
+        return key
+    key = base64.b64decode(encoded, validate=True)
+    if len(key) != 32:
+        raise VaultError("Invalid master key")
+    return key
+
+class Vault:
+    def __init__(self, state: Path, key: bytes, *, initialize: bool = False):
+        if len(key) != 32:
+            raise VaultError("Expected a 256-bit key")
+        self.state = private_dir(state)
+        self.path = self.state / "vault.sqlite3"
+        try:
+            check_private_file(self.path)
+        except FileNotFoundError:
+            if not initialize:
+                raise VaultError("Vault not initialized") from None
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        self.cipher = AESGCM(key)
+        with closing(self._connect()) as db, db:
+            db.executescript("""
+            CREATE TABLE IF NOT EXISTS secrets (
+                project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT NOT NULL,
+                nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, version INTEGER NOT NULL,
+                PRIMARY KEY(project, environment, name)
+            );
+            CREATE TABLE IF NOT EXISTS audit (
+                id INTEGER PRIMARY KEY, timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+                project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT NOT NULL,
+                action TEXT NOT NULL
+            );
+            """)
+    def _connect(self):
+        return sqlite3.connect(self.path, timeout=10)
+    @staticmethod
+    def _aad(project, environment, name):
+        return json.dumps(["env-orchestrator-v1", project, environment, name], separators=(",", ":")).encode()
+    def exists(self, project, environment, name) -> bool:
+        with closing(self._connect()) as db:
+            return db.execute("SELECT 1 FROM secrets WHERE project=? AND environment=? AND name=?", (project,environment,name)).fetchone() is not None
+    def _read(self, project, environment, name) -> str:
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT nonce,ciphertext FROM secrets WHERE project=? AND environment=? AND name=?", (project,environment,name)).fetchone()
+        if row is None:
+            raise VaultError("Credential not enrolled")
+        try:
+            return self.cipher.decrypt(row[0], row[1], self._aad(project,environment,name)).decode()
+        except Exception:
+            raise VaultError("Credential authentication failed") from None
+    def _write(self, project, environment, name, value: str, *, replace=False) -> bool:
+        if not value:
+            raise VaultError("Empty credentials are not allowed")
+        nonce = secrets.token_bytes(12)
+        data = self.cipher.encrypt(nonce, value.encode(), self._aad(project,environment,name))
+        with closing(self._connect()) as db, db:
+            sql = """INSERT INTO secrets VALUES (?, ?, ?, ?, ?, 1)
+                     ON CONFLICT(project,environment,name) DO NOTHING"""
+            if replace:
+                sql = """INSERT INTO secrets VALUES (?, ?, ?, ?, ?, 1)
+                         ON CONFLICT(project,environment,name) DO UPDATE SET
+                         nonce=excluded.nonce,ciphertext=excluded.ciphertext,version=secrets.version+1"""
+            cursor = db.execute(sql, (project, environment, name, nonce, data))
+            if cursor.rowcount:
+                db.execute("INSERT INTO audit(project,environment,name,action) VALUES (?,?,?,?)",
+                           (project,environment,name,"vault_enrolled"))
+            return bool(cursor.rowcount)
+    def generate_once(self, project, environment, name) -> None:
+        self._write(project, environment, name, secrets.token_urlsafe(32))
+    def audit(self, project, environment, name, action):
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT INTO audit(project,environment,name,action) VALUES (?,?,?,?)",
+                       (project,environment,name,action))
