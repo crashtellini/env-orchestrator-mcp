@@ -37,7 +37,7 @@ def plan(project: Project, vault: Vault, provider: Destination, environment: str
         items.append({"name": var.name, "source": var.source, "local_present": local, "action": action})
     return {"project": project.slug, "environment": environment, "destination": destination, "items": items,
             **({"write_semantics": "non_atomic_create_intent; external writer race possible"}
-               if destination in {"github", "cloudflare"} else {})}
+               if destination in {"github", "cloudflare", "cloudflare_pages"} else {})}
 
 def sync(project: Project, vault: Vault, provider: Destination, environment: str, *, source: Source | None = None, destination: str = "vercel") -> dict:
     project.assert_write(environment)

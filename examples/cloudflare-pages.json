@@ -1,0 +1,28 @@
+{
+  "slug": "example-store",
+  "repository": "example/example-store",
+  "repository_root": "/absolute/path/to/example-store",
+  "cloudflare_pages": {
+    "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "project_name": "example-store",
+    "allow_nonatomic_create": true,
+    "allow_preview_config": true
+  },
+  "auto_create": ["preview"],
+  "variables": [
+    {
+      "name": "CHECKOUT_SECRET",
+      "environments": ["preview"],
+      "source": "generated",
+      "classification": "secret",
+      "destinations": ["cloudflare_pages"]
+    },
+    {
+      "name": "PUBLIC_SITE_URL",
+      "environments": ["preview"],
+      "source": "vault",
+      "classification": "public",
+      "destinations": ["cloudflare_pages"]
+    }
+  ]
+}

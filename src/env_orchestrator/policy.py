@@ -15,7 +15,7 @@ KEY_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 PUBLIC_PREFIXES = ("NEXT_PUBLIC_", "VITE_", "PUBLIC_", "REACT_APP_", "EXPO_PUBLIC_", "NUXT_PUBLIC_", "GATSBY_", "SVELTE_PUBLIC_")
 SUPABASE_SOURCES = frozenset({"supabase_url", "supabase_publishable", "supabase_secret"})
 SOURCES = frozenset({"vault", "generated"}) | SUPABASE_SOURCES
-DESTINATIONS = frozenset({"vercel", "github", "cloudflare"})
+DESTINATIONS = frozenset({"vercel", "github", "cloudflare", "cloudflare_pages"})
 SCOPE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
 WORKER_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 ACCOUNT_ID = re.compile(r"^[a-f0-9]{32}$")
@@ -58,6 +58,8 @@ class Project:
     cloudflare_workers: tuple[tuple[str, str], ...] = ()
     deploy_branch: str | None = None
     health_path: str | None = None
+    pages_account: str | None = None
+    pages_project: str | None = None
 
     def for_environment(self, environment: str, destination: str | None = None) -> tuple[Variable, ...]:
         valid_env(environment)
@@ -69,6 +71,8 @@ class Project:
             scope = dict(self.github_environments).get(environment)
         elif destination == "cloudflare":
             scope = dict(self.cloudflare_workers).get(environment)
+        elif destination == "cloudflare_pages":
+            scope = self.pages_project if environment == "preview" else None
         else:
             raise PolicyError("Unknown scoped destination")
         if not scope:
@@ -115,6 +119,9 @@ class Project:
         if self.cloudflare_workers:
             result["cloudflare"] = {"account_id": self.cloudflare_account, "workers": dict(self.cloudflare_workers),
                                     "allow_nonatomic_create": True, "allow_worker_release": True}
+        if self.pages_project:
+            result["cloudflare_pages"] = {"account_id": self.pages_account, "project_name": self.pages_project,
+                "allow_nonatomic_create": True, "allow_preview_config": True}
         if self.deploy_branch:
             result["deployment"] = {"branch": self.deploy_branch, "allow_preview": True,
                                     **({"health_path": self.health_path} if self.health_path else {})}
@@ -143,7 +150,7 @@ def _scopes(raw, regex):
     return tuple(sorted(raw.items()))
 
 def parse_manifest(obj: dict) -> Project:
-    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "deployment", "auto_create", "variables"})
+    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "deployment", "auto_create", "variables"})
     try:
         slug, repository, target = obj["slug"], obj["repository"], obj.get("vercel", {})
         if not PROJECT.fullmatch(slug) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository) or repository.split("/")[1] in {".", ".."}:
@@ -192,6 +199,15 @@ def parse_manifest(obj: dict) -> Project:
             if not ACCOUNT_ID.fullmatch(cf_account):
                 raise PolicyError("Invalid Cloudflare account ID")
             cf_workers = _scopes(cloudflare["workers"], WORKER_NAME)
+        pages_account, pages_project = None, None
+        if "cloudflare_pages" in obj:
+            pages = obj["cloudflare_pages"]
+            _only(pages, {"account_id", "project_name", "allow_nonatomic_create", "allow_preview_config"})
+            if pages.get("allow_nonatomic_create") is not True or pages.get("allow_preview_config") is not True:
+                raise PolicyError("Pages requires explicit non-atomic preview configuration opt-in")
+            pages_account, pages_project = pages["account_id"], pages["project_name"]
+            if not ACCOUNT_ID.fullmatch(pages_account) or not WORKER_NAME.fullmatch(pages_project):
+                raise PolicyError("Use exact Pages account ID and project name")
         deploy_branch, health_path = None, None
         if "deployment" in obj:
             deploy = obj["deployment"]
@@ -241,10 +257,12 @@ def parse_manifest(obj: dict) -> Project:
                 raise PolicyError("GitHub secret requires uppercase name and enrolled non-production environment")
             if "cloudflare" in destinations and (envs - dict(cf_workers).keys() or classification != "secret"):
                 raise PolicyError("Cloudflare destination requires a secret in an enrolled Worker")
+            if "cloudflare_pages" in destinations and (not pages_project or envs != {"preview"}):
+                raise PolicyError("Pages destination is limited to the enrolled preview configuration")
             variables.append(Variable(name, envs, source, classification, tuple(sorted(key_ids.items())), destinations))
-        if not (pid or provision_name or gh_envs or cf_workers):
+        if not (pid or provision_name or gh_envs or cf_workers or pages_project):
             raise PolicyError("At least one destination must be enrolled")
-        return Project(slug, repository, pid, tid, auto, tuple(variables), tuple(sorted(refs.items())), provision_name, root, gh_envs, cf_account, cf_workers, deploy_branch, health_path)
+        return Project(slug, repository, pid, tid, auto, tuple(variables), tuple(sorted(refs.items())), provision_name, root, gh_envs, cf_account, cf_workers, deploy_branch, health_path, pages_account, pages_project)
     except (KeyError, TypeError):
         raise PolicyError("Invalid project manifest") from None
 

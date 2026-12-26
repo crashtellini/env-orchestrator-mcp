@@ -74,7 +74,7 @@ def snapshot(vault):
             if path.stem != project.slug:
                 raise ValueError()
             providers = {"vercel": bool(project.project_id or project.provision_name), "supabase": bool(project.supabase_refs),
-                         "github": bool(project.github_environments or project.deploy_branch), "cloudflare": bool(project.cloudflare_workers)}
+                         "github": bool(project.github_environments or project.deploy_branch), "cloudflare": bool(project.cloudflare_workers), "cloudflare_pages": bool(project.pages_project)}
             projects.append({"project": project.slug, "repository": project.repository,
                 "provisioning": provisioning_status(project, vault), "auto_create": sorted(project.auto_create),
                 "deploy_branch": project.deploy_branch,

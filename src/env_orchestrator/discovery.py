@@ -9,7 +9,7 @@ from .policy import PolicyError, NAME
 MAX_FILES = 1000
 MAX_BYTES = 256 * 1024
 MAX_TOTAL = 16 * 1024 * 1024
-TEMPLATES = {".env.example", ".env.sample", ".env.template"}
+TEMPLATES = {".env.example", ".env.sample", ".env.template", ".dev.vars.example", ".dev.vars.sample", ".dev.vars.template"}
 SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py"}
 SKIP_DIRS = {"node_modules", "vendor", "dist", "build", ".git", ".next", ".venv"}
 PATTERNS = [
@@ -90,7 +90,7 @@ def discover(project):
             if p.is_absolute() or ".." in p.parts or set(p.parts) & SKIP_DIRS:
                 continue
             template = p.name in TEMPLATES
-            if not template and (p.name.startswith(".env") or p.suffix not in SUFFIXES):
+            if not template and (p.name.startswith((".env", ".dev.vars")) or p.suffix not in SUFFIXES):
                 continue
             if scanned + skipped >= MAX_FILES or bytes_read >= MAX_TOTAL:
                 skipped += 1

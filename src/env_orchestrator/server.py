@@ -7,7 +7,7 @@ from .vercel import Vercel
 from .providers import ProviderError
 from .provision import VercelProjects, effective_project, plan_provision as project_plan, provision, provisioning_status
 from .discovery import discover
-from .destinations import GitHubSecrets, CloudflareWorkers
+from .destinations import GitHubSecrets, CloudflareWorkers, CloudflarePages
 from .deploy import PreviewDeployment
 
 def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None) -> FastMCP:
@@ -26,6 +26,8 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             return GitHubSecrets(target, vault, environment, vault._read(project.slug, "provider", "GITHUB_TOKEN"))
         if destination == "cloudflare":
             return CloudflareWorkers(target, vault, environment, vault._read(project.slug, "provider", "CLOUDFLARE_TOKEN"))
+        if destination == "cloudflare_pages":
+            return CloudflarePages(target, vault, environment, vault._read(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"))
         raise PolicyError("Unknown destination")
     def execute(fn, environment: str, destination: str = "vercel"):
         instance = None
@@ -126,6 +128,8 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             "cloudflare_workers": dict(project.cloudflare_workers),
             "cloudflare_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_TOKEN"),
             "deployment_branch": project.deploy_branch,
+            "cloudflare_pages_project": project.pages_project,
+            "cloudflare_pages_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"),
             "variables": [{"name": v.name, "source": v.source, "environments": sorted(v.environments),
                            "classification": v.classification, "destinations": sorted(v.destinations)} for v in project.variables]}
     @mcp.tool()

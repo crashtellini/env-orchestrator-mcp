@@ -6,10 +6,10 @@ Manage environment-variable dependencies with a project-scoped MCP server. It
 uses provider APIs directly, fills missing variables in pre-authorized
 environments, and never exposes their values as MCP outputs. A single project
 policy can connect Supabase credential sources, Vercel, GitHub Actions
-environment secrets, and isolated Cloudflare Workers. It can also initiate and
+environment secrets, isolated Cloudflare Workers and Cloudflare Pages preview configuration. It can also initiate and
 verify a Vercel preview build from an explicitly enrolled GitHub branch.
 
-**v0.4.0 · Pre-1.0 · macOS owner setup · Network-free tests**
+**v0.4.1 · Pre-1.0 · macOS owner setup · Network-free tests**
 
 ## What works today
 
@@ -27,6 +27,7 @@ verify a Vercel preview build from an explicitly enrolled GitHub branch.
 | Guarded Vercel project creation and verification | Implemented; mocked tests, not live-verified |
 | GitHub Actions environment secrets (libsodium sealed box) | Implemented; non-atomic API opt-in; mock-tested |
 | Cloudflare Workers secret bindings | Implemented; isolated Worker/release opt-in; mock-tested |
+| Cloudflare Pages preview variables and secrets | Implemented; narrow preview-only PATCH; mock-tested |
 | Multi-destination orchestration | Implemented; mock-tested |
 | Vercel preview deployment, receipt, health verification | Implemented; existing linked project; mock-tested |
 | Token-authenticated local dashboard | Implemented; local HTTP auth/inventory tests |
@@ -49,6 +50,7 @@ flowchart TD
     D -->|HTTPS provider API| G[Vercel]
     D -->|Sealed box| L[GitHub environment secrets]
     D -->|Secret binding| M[Cloudflare Workers]
+    D -->|Preview config| P[Cloudflare Pages]
     D --> H[Sanitized audit log]
     B --> N[Preview deployment and verification]
     N --> G
@@ -217,8 +219,8 @@ sequenceDiagram
 See [examples/multi-provider.json](examples/multi-provider.json) for a complete
 example. The same locally encrypted source value can be reused across its
 declared destinations **within one project and environment only**. Each
-variable has optional `destinations` (defaults to `["vercel"]`). A GitHub- or
-Cloudflare-only project may omit the Vercel section entirely.
+variable has optional `destinations` (defaults to `["vercel"]`). A GitHub-,
+Cloudflare Workers-, or Pages-only project may omit the Vercel section entirely.
 
 Enroll narrowly scoped API tokens using the owner terminal:
 
@@ -250,7 +252,7 @@ and can update an existing secret. Both `allow_nonatomic_create` and
 `allow_worker_release` must be explicitly true; never enroll a live Worker.
 If the legacy settings API stops working, the adapter refuses to write.
 
-For either provider, a persistent per-target/per-variable claim prevents
+For these non-atomic destinations, a persistent per-target/per-variable claim prevents
 repeated local operations, and existing names are skipped. It is not an
 atomic remote compare-and-set: external systems can still race between
 inspection and the write. An uncertain or missing previously claimed value
@@ -259,6 +261,35 @@ No API exists here to retrieve the original remote secret.
 
 References: [GitHub Actions secrets REST API](https://docs.github.com/en/rest/actions/secrets)
 and [Cloudflare Worker secrets API](https://developers.cloudflare.com/api/workers/secrets/methods/update/).
+
+### Cloudflare Pages projects
+
+Pages is a separate destination from standalone Workers. Use
+`examples/cloudflare-pages.json` or generate a read-only draft from a tracked
+local checkout (including `.dev.vars.example`):
+
+```sh
+env-orchestrator draft /absolute/path/to/store example-store --destination cloudflare_pages > ~/private-pages.json
+```
+
+Replace the placeholders with an existing Pages account/project and review
+every variable; set the two Pages opt-ins and `auto_create: ["preview"]`
+only when ready. Enroll a narrowly scoped Pages Write token using
+`env-orchestrator enroll-token example-store --provider cloudflare_pages`.
+The adapter inventories only the preview configuration, detects existing names
+and known binding collisions, and sends a narrow PATCH containing just one
+missing preview variable. Public variables use `plain_text` and secrets use
+`secret_text`; it never sends production configuration or deletion keys.
+A Stripe live-mode secret key is rejected in preview. Other test/live
+credentials still require correct owner enrollment. Preview variables become
+available on appropriate subsequent deployments. Cloudflare Pages deployments
+continue through the project's existing Git integration or CI pipeline; this
+release does not trigger Pages deployments. For builds performed externally,
+build-time variables may also need a separately enrolled CI destination.
+
+Like the other non-atomic providers, PATCH can overwrite an existing name if
+an external writer races the inventory check; explicit owner consent and
+exclusive management are required. [Pages update API](https://developers.cloudflare.com/api/pages/methods/edit/).
 
 ### Autonomous preview deployment
 

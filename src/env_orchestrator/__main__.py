@@ -26,6 +26,9 @@ def main():
     d.add_argument("slug")
     d.add_argument("--project-id")
     d.add_argument("--team-id")
+    d.add_argument("--destination", choices=["vercel", "cloudflare_pages"], default="vercel")
+    d.add_argument("--pages-account")
+    d.add_argument("--pages-project")
     dash = sub.add_parser("dashboard")
     dash.add_argument("--port", type=int, default=8765)
     amendment = sub.add_parser("amend")
@@ -36,14 +39,15 @@ def main():
         p = sub.add_parser(cmd)
         p.add_argument("project")
         if cmd == "enroll-token":
-            p.add_argument("--provider", choices=["vercel", "supabase", "github", "cloudflare"], default="vercel")
+            p.add_argument("--provider", choices=["vercel", "supabase", "github", "cloudflare", "cloudflare_pages"], default="vercel")
         if cmd == "enroll-value":
             p.add_argument("environment")
             p.add_argument("name")
     args = parser.parse_args()
     try:
         if args.command == "draft":
-            print(json.dumps(draft(args.repository_root, args.slug, args.project_id, args.team_id), indent=2))
+            print(json.dumps(draft(args.repository_root, args.slug, args.project_id, args.team_id, destination=args.destination,
+                                  pages_account=args.pages_account, pages_project=args.pages_project), indent=2))
             return
         state = private_dir(args.state)
         registry = private_dir(state/"projects")
@@ -91,6 +95,8 @@ def main():
                 raise PolicyError("No GitHub integration registered")
             if args.provider == "cloudflare" and not project.cloudflare_workers:
                 raise PolicyError("No Cloudflare integration registered")
+            if args.provider == "cloudflare_pages" and not project.pages_project:
+                raise PolicyError("No Cloudflare Pages integration registered")
             vault._write(project.slug, "provider", f"{args.provider.upper()}_TOKEN",
                          prompt_secret(f"{args.provider} management token: "), replace=True)
             print("Provider credential stored.")

@@ -10,7 +10,7 @@ from .policy import Project, PUBLIC_PREFIXES, PROJECT, parse_manifest, PolicyErr
 from .vault import check_private_file
 
 
-def draft(root: Path, slug: str, project_id: str | None = None, team_id: str | None = None):
+def draft(root: Path, slug: str, project_id: str | None = None, team_id: str | None = None, *, destination="vercel", pages_account=None, pages_project=None):
     root = root.resolve(strict=True)
     origins = git(root, "config", "--local", "--get-all", "remote.origin.url").splitlines()
     repo = github_repo(origins[0]) if len(origins) == 1 else None
@@ -20,7 +20,7 @@ def draft(root: Path, slug: str, project_id: str | None = None, team_id: str | N
     # supplied. All writes are disabled and no credential sources are guessed.
     model = Project(slug, repo, None, None, frozenset(), (), repository_root=str(root))
     names = discover(model)["names"]
-    return {
+    result = {
         "slug": slug, "repository": repo, "repository_root": str(root),
         "vercel": {"project_id": project_id or "REPLACE_WITH_PROJECT_ID", "team_id": team_id},
         "auto_create": [],
@@ -28,14 +28,22 @@ def draft(root: Path, slug: str, project_id: str | None = None, team_id: str | N
                        "classification": "public" if n.startswith(PUBLIC_PREFIXES) else "secret"}
                       for n in names],
     }
+    if destination == "cloudflare_pages":
+        result.pop("vercel")
+        result["cloudflare_pages"] = {"account_id": pages_account or "REPLACE_WITH_ACCOUNT_ID",
+            "project_name": pages_project or "REPLACE_WITH_PAGES_PROJECT_NAME",
+            "allow_nonatomic_create": False, "allow_preview_config": False}
+        for variable in result["variables"]:
+            variable["destinations"] = ["cloudflare_pages"]
+    return result
 
 
 def additive_amend(old, new):
     # Scope/credential coordinates already enrolled cannot be redirected.
     for name in ("slug", "repository", "project_id", "team_id", "provision_name", "repository_root",
-                 "cloudflare_account", "deploy_branch", "health_path"):
+                 "cloudflare_account", "deploy_branch", "health_path", "pages_account", "pages_project"):
         a, b = getattr(old, name), getattr(new, name)
-        if a != b and not (name in {"repository_root", "cloudflare_account", "deploy_branch", "health_path"} and a is None):
+        if a != b and not (name in {"repository_root", "cloudflare_account", "deploy_branch", "health_path", "pages_account", "pages_project"} and a is None):
             raise PolicyError("Existing identity or scope cannot change")
     for field in ("supabase_refs", "github_environments", "cloudflare_workers"):
         if not set(getattr(old, field)) <= set(getattr(new, field)):

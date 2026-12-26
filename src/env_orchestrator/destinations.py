@@ -158,3 +158,65 @@ class CloudflareWorkers(ScopedDestination):
         # opt in with a dedicated non-production Worker.
         self.cf_result(self.request("PUT", self.prefix + "/secrets",
                                     payload={"name": variable.name, "text": value, "type": "secret_text"}))
+
+
+class CloudflarePages(ScopedDestination):
+    """Configure only the Pages preview environment through a narrow PATCH."""
+    destination = "cloudflare_pages"
+
+    def __init__(self, project, vault, environment, token, *, transport=None):
+        if not project.pages_account or environment != "preview":
+            raise PolicyError("Cloudflare Pages preview scope not enrolled")
+        super().__init__(project, vault, environment, token,
+                         base_url="https://api.cloudflare.com/client/v4/", transport=transport)
+        self.prefix = f"accounts/{project.pages_account}/pages/projects/{self.scope_name}"
+        self.ledger_scope = f"cloudflare-pages:{project.pages_account}:{self.scope_name}:preview"
+
+    def _result(self, response):
+        data = self.data(response)
+        result = data.get("result")
+        if data.get("success") is not True or data.get("errors") or not isinstance(result, dict):
+            raise ProviderError("Pages request unsuccessful")
+        if result.get("name") != self.scope_name:
+            raise ProviderError("Pages project identity mismatch")
+        return result
+
+    def list(self):
+        data = self._result(self.request("GET", self.prefix))
+        configs = data.get("deployment_configs")
+        preview = configs.get("preview") if isinstance(configs, dict) else None
+        if not isinstance(preview, dict) or "env_vars" not in preview:
+            raise ProviderError("Incomplete Pages preview configuration")
+        variables = preview["env_vars"]
+        if variables is None:
+            variables = {}
+        if not isinstance(variables, dict):
+            raise ProviderError("Malformed Pages variable inventory")
+        result = {}
+        for name, entry in variables.items():
+            if not NAME.fullmatch(name) or not isinstance(entry, dict):
+                raise ProviderError("Malformed Pages environment variable")
+            # An unknown binding type is considered ambiguous rather than absent.
+            result[name] = entry.get("type") not in {"plain_text", "secret_text"}
+        for binding in ("kv_namespaces", "d1_databases", "r2_buckets", "durable_object_namespaces",
+                        "services", "analytics_engine_datasets", "ai_bindings", "browser",
+                        "hyperdrive_bindings", "vectorize_bindings", "queue_producers",
+                        "mtls_certificates", "dispatch_namespaces"):
+            other = preview.get(binding)
+            if other is None:
+                continue
+            if not isinstance(other, dict):
+                raise ProviderError("Unrecognized Pages binding inventory")
+            for name in other:
+                result[name] = True
+        return tuple(ObservedVariable(name, frozenset({"preview"}), scoped) for name, scoped in result.items())
+
+    def write(self, variable, value):
+        # Reject obvious Stripe live-mode credentials in preview. Other
+        # provider credentials still require correct owner classification.
+        if variable.name == "STRIPE_SECRET_KEY" and value.startswith(("sk_live_", "rk_live_")):
+            raise ProviderError("Live-mode Stripe key denied in preview")
+        kind = "secret_text" if variable.classification == "secret" else "plain_text"
+        self._result(self.request("PATCH", self.prefix,
+            payload={"deployment_configs": {"preview": {"env_vars": {
+                variable.name: {"type": kind, "value": value}}}}}))
