@@ -1,0 +1,21 @@
+{
+  "slug": "example-new-store",
+  "repository": "example/example-new-store",
+  "repository_root": "/absolute/path/to/example-new-store",
+  "vercel": {
+    "team_id": "team_example",
+    "provision": {
+      "name": "example-new-store",
+      "allow_create": true
+    }
+  },
+  "auto_create": ["preview"],
+  "variables": [
+    {
+      "name": "CRON_SECRET",
+      "environments": ["preview"],
+      "source": "generated",
+      "classification": "secret"
+    }
+  ]
+}

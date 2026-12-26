@@ -18,6 +18,8 @@ environments, and never exposes their values as MCP outputs.
 | Vercel direct REST integration | Implemented; mocked tests, not live-verified |
 | Audit events without credential values | Implemented |
 | Supabase → Vercel credential resolution | Implemented; mocked tests, not live-verified |
+| Repository-aware static variable discovery | Implemented; local checkout only |
+| Guarded Vercel project creation and verification | Implemented; mocked tests, not live-verified |
 | GitHub / Cloudflare and additional destinations | Roadmap |
 | Rotation, exact drift detection, dashboard, remote hosting | Roadmap |
 
@@ -28,6 +30,9 @@ flowchart TD
     A[AI coding agent] -->|MCP stdio| B[Project-scoped orchestrator]
     B --> C[Owner-enrolled policy]
     B --> D[Reconciliation engine]
+    B --> J[Names-only repository discovery]
+    B --> K[One-shot provisioning ledger]
+    K --> G
     D --> E[Encrypted SQLite vault]
     E --- F[macOS Keychain]
     D -->|Resolve approved keys| I[Supabase Management API]
@@ -35,7 +40,7 @@ flowchart TD
     D --> H[Sanitized audit log]
 ```
 
-No Vercel CLI is required. One-time owner enrollment is deliberate; all normal
+No provider CLI is required. Discovery uses local Git metadata only. One-time owner enrollment is deliberate; all normal
 planning and synchronization happen through the MCP server.
 
 ## Quick start (macOS)
@@ -88,12 +93,44 @@ cannot be switched by a tool call. Agent tools:
 | Tool | Behavior |
 | --- | --- |
 | `project_status` | Project metadata and approved variable names |
+| `discover_environment()` | Discover static names in an enrolled local repository |
+| `plan_provision()` | Read-only check of exact preapproved project name |
+| `provision_project()` | Create a bare project once and verify its immutable ID |
 | `plan_environment(environment)` | Remote metadata and local availability; no writes |
 | `sync_environment(environment)` | Create missing approved variables through the API; generate declared secrets if necessary |
 
 Ask your coding agent: **Inspect the preview environment, reconcile any missing
 variables and report what is still blocked.** A local value enrolled for another
 project or environment is never used as a fallback.
+
+### New projects and repository discovery
+
+For a new Vercel project use `examples/provision-project.json`. Instead of
+an existing `project_id`, enroll an exact team ID, a project name, and
+`allow_create: true`. Use a Vercel token authorized to create a project in that
+team. The agent can call `plan_provision`, `provision_project`, then
+`plan_environment("preview")` and `sync_environment("preview")`. The provider
+ID is recorded locally after creation and verified against the enrolled team
+and name before it can receive variables. No Git integration, deployment,
+database creation or plan upgrade is performed.
+
+A preexisting name is never automatically adopted. A persistent SQLite claim
+prevents repeated or concurrent create calls for the same enrolled project.
+After a timeout or interrupted creation with no recorded provider ID, an owner
+must inspect the Vercel dashboard and reconcile the outcome manually. If the
+ID is known but verification fails, another call retries verification only.
+For manual recovery, register a fresh slug with the independently verified
+existing Vercel ID; re-enroll credentials for that slug if needed.
+
+Set the optional `repository_root` to the canonical absolute path of a local
+Git checkout matching the enrolled GitHub repository. `discover_environment`
+then scans tracked source files and names-only dotenv examples for simple
+static environment references. Real dotenv files are excluded; symlinks,
+oversized files and nonregular files are skipped. It does not return source
+lines or values. Dynamic references and unsupported languages/frameworks may
+be missed, so discovery is advisory, not a proof of completeness. It never
+extends the variable allowlist. Unknown variables need an owner-enrolled
+policy (currently a fresh registration) before the agent can write them.
 
 ### Cross-platform example: Supabase → Vercel
 
@@ -157,7 +194,9 @@ python -m env_orchestrator.demo
 * Values are encrypted with authenticated AES-GCM and bound to project,
   environment and name. A missing Keychain key fails closed. Private state
   defaults to `~/.env-orchestrator/` and is never a repository artifact.
-* A failed or timed-out creation is not blindly retried. Re-plan first.
+* A failed or timed-out environment-variable creation is not blindly retried.
+  Re-plan first. Project creation has a persistent one-shot ledger; ambiguous
+  creation requires owner review.
 * Provider errors and output are reduced to safe metadata; audit events store
   names and actions, never values.
 * This is **not** a security sandbox: an agent with unrestricted shell access
@@ -182,9 +221,9 @@ or actual secrets are necessary.
 
 1. Add GitHub Actions and Cloudflare Workers destinations; optionally provision Supabase projects under explicit budget and account policies.
 2. Add immutable receipts for managed secret versions and explicit rotation.
-3. Add safe dependency discovery from names-only application manifests.
+3. Expand dependency discovery and add owner-controlled additive policy updates.
 4. Add an owner enrollment dashboard and narrowly scoped remote execution.
-5. Integrate deployment verification and recovery workflows.
+5. Integrate repository linkage, deployment verification and recovery workflows.
 
 ## License
 

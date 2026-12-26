@@ -67,6 +67,10 @@ class Vault:
                 nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, version INTEGER NOT NULL,
                 PRIMARY KEY(project, environment, name)
             );
+            CREATE TABLE IF NOT EXISTS provisions (
+                project TEXT PRIMARY KEY, team TEXT NOT NULL, name TEXT NOT NULL,
+                state TEXT NOT NULL, provider_id TEXT
+            );
             CREATE TABLE IF NOT EXISTS audit (
                 id INTEGER PRIMARY KEY, timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
                 project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT NOT NULL,

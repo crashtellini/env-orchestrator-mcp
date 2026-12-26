@@ -6,6 +6,8 @@ from .providers import ObservedVariable, ProviderError
 
 class Vercel:
     def __init__(self, project: Project, token: str, *, transport=None):
+        if not project.project_id:
+            raise ProviderError("Vercel project ID must be bound before environment access")
         self.project = project
         self.client = httpx.Client(
             base_url="https://api.vercel.com", headers={"Authorization": f"Bearer {token}"},

@@ -39,11 +39,13 @@ class Variable:
 class Project:
     slug: str
     repository: str
-    project_id: str
+    project_id: str | None
     team_id: str | None
     auto_create: frozenset[str]
     variables: tuple[Variable, ...]
     supabase_refs: tuple[tuple[str, str], ...] = ()
+    provision_name: str | None = None
+    repository_root: str | None = None
 
     def for_environment(self, environment: str) -> tuple[Variable, ...]:
         valid_env(environment)
@@ -71,6 +73,11 @@ class Project:
                 for v in self.variables
             ],
         }
+        if self.provision_name:
+            result["vercel"] = {"team_id": self.team_id, "provision": {
+                "name": self.provision_name, "allow_create": True}}
+        if self.repository_root:
+            result["repository_root"] = self.repository_root
         if self.supabase_refs:
             result["supabase"] = {"project_refs": dict(self.supabase_refs)}
         return result
@@ -88,15 +95,29 @@ def _environments(value) -> frozenset[str]:
     return result
 
 def parse_manifest(obj: dict) -> Project:
-    _only(obj, {"slug", "repository", "vercel", "supabase", "auto_create", "variables"})
+    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "auto_create", "variables"})
     try:
         slug, repository, target = obj["slug"], obj["repository"], obj["vercel"]
         if not PROJECT.fullmatch(slug) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
             raise PolicyError("Invalid project slug or repository")
-        _only(target, {"project_id", "team_id"})
-        pid, tid = target["project_id"], target.get("team_id")
-        if not PROJECT_ID.fullmatch(pid) or (tid is not None and not TEAM_ID.fullmatch(tid)):
-            raise PolicyError("Explicit Vercel project ID and optional team ID required")
+        _only(target, {"project_id", "team_id", "provision"})
+        pid, tid = target.get("project_id"), target.get("team_id")
+        provision_name = None
+        if tid is not None and not TEAM_ID.fullmatch(tid):
+            raise PolicyError("Invalid Vercel team ID")
+        if "provision" in target:
+            provision = target["provision"]
+            _only(provision, {"name", "allow_create"})
+            if ("project_id" in target or tid is None or provision.get("allow_create") is not True
+                    or not PROJECT.fullmatch(provision["name"])):
+                raise PolicyError("Provisioning requires an exact project name, team and explicit opt-in")
+            provision_name = provision["name"]
+        elif not PROJECT_ID.fullmatch(pid):
+            raise PolicyError("Explicit Vercel project ID required")
+        root = obj.get("repository_root")
+        if root is not None and (not isinstance(root, str) or not Path(root).is_absolute() or
+                                 "\x00" in root or ".." in Path(root).parts):
+            raise PolicyError("Repository root must be an absolute local path")
         auto = _environments(obj.get("auto_create", []))
         if auto - WRITABLE:
             raise PolicyError("Production writes are forbidden in this release")
@@ -133,7 +154,7 @@ def parse_manifest(obj: dict) -> Project:
             if any(not KEY_ID.fullmatch(key_id) for key_id in key_ids.values()):
                 raise PolicyError("Invalid key ID")
             variables.append(Variable(name, envs, source, classification, tuple(sorted(key_ids.items()))))
-        return Project(slug, repository, pid, tid, auto, tuple(variables), tuple(sorted(refs.items())))
+        return Project(slug, repository, pid, tid, auto, tuple(variables), tuple(sorted(refs.items())), provision_name, root)
     except (KeyError, TypeError):
         raise PolicyError("Invalid project manifest") from None
 

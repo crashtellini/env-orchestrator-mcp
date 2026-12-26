@@ -134,7 +134,7 @@ class OrchestrationTests(unittest.TestCase):
     def test_mcp_exposes_no_secret_retrieval(self):
         server = build_server(self.project,self.vault)
         tool_names = [t.name for t in asyncio.run(server.list_tools())]
-        self.assertEqual(set(tool_names), {"project_status","plan_environment","sync_environment"})
+        self.assertEqual(set(tool_names), {"project_status","plan_environment","sync_environment","discover_environment","plan_provision","provision_project"})
     def test_mcp_sync_end_to_end(self):
         self.vault._write("test-app","preview","API_KEY","private-sentinel")
         def factory():
