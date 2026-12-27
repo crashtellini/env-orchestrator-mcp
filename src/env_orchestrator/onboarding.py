@@ -58,6 +58,8 @@ def additive_amend(old, new):
         raise PolicyError("Amendment must be additive; stop server before revoking policy")
     if old.supabase_edge_write and not new.supabase_edge_write:
         raise PolicyError("Existing Supabase secret grant cannot change")
+    if old.domain and old.domain != new.domain:
+        raise PolicyError("Existing registrar policy cannot change once enrolled")
     if old.generated_rule and old.generated_rule != new.generated_rule:
         raise PolicyError("Generated application-secret rule cannot change once enrolled")
     new_vars = {v.name: v for v in new.variables}

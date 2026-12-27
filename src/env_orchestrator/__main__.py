@@ -16,6 +16,7 @@ from .downstream import validate_token, PROFILES
 from .reconcile import effective_variables
 from .pilot import prepare_pilot, bulk_import, local_readiness
 from .providers import reject_live_stripe, ProviderError
+from .registrar import DomainWorkflow, credential_names, validate_credentials
 
 def prompt_secret(label: str) -> str:
     if not sys.stdin.isatty():
@@ -86,6 +87,13 @@ def main():
         if cmd in {"enroll-value", "recover-generated-value"}:
             p.add_argument("environment")
             p.add_argument("name")
+    registrar = sub.add_parser("enroll-registrar", help="Store a dedicated registrar credential locally")
+    registrar.add_argument("project")
+    registrar.add_argument("--provider", choices=["porkbun", "cloudflare"], required=True)
+    approval = sub.add_parser("approve-domain", help="Locally approve one exact fresh domain quote for 10 minutes")
+    approval.add_argument("project")
+    approval.add_argument("registrar", choices=["porkbun", "cloudflare"])
+    approval.add_argument("domain")
     args = parser.parse_args()
     try:
         if args.command == "draft":
@@ -167,6 +175,34 @@ def main():
             vault._write(project.slug, "gateway", "ACCESS_TOKEN", token, replace=True)
             print("Local client capability (not a provider credential); copy to the client environment:")
             print(token)
+        elif args.command == "enroll-registrar":
+            if not project.domain or args.provider not in project.domain.registrars:
+                raise PolicyError("Registrar policy not enrolled")
+            if vault.domain_registration(project.slug, project.domain.mode):
+                raise PolicyError("Registration attempt already recorded; credential must remain bound")
+            if args.provider == "porkbun":
+                value = json.dumps({"api": prompt_secret("Porkbun API key: "),
+                                    "secret": prompt_secret("Porkbun secret API key: ")})
+            else:
+                value = prompt_secret("Cloudflare Registrar API token: ")
+            validate_credentials(project.domain, args.provider, value)
+            vault._write(project.slug, "registrar", credential_names(args.provider)[0], value, replace=True)
+            print("Dedicated registrar credential stored.")
+        elif args.command == "approve-domain":
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                raise PolicyError("Local interactive owner approval required")
+            def confirm(quote):
+                print(json.dumps(quote, indent=2))
+                print("Registration is nonrefundable in live mode. Renewal pricing may change.")
+                if args.registrar == "porkbun":
+                    print("Review Porkbun's registration agreement, product terms, privacy/data processing and automatic renewal terms first. Account credit is used; account auto-renew settings apply.")
+                    print("https://porkbun.com/legal")
+                else:
+                    print("Review Cloudflare Registrar terms first. Default payment method and registrant are used; auto-renew is disabled. Cloudflare cannot atomically pin the price: the charge could differ from this rechecked quote.")
+                    print("https://www.cloudflare.com/domain-registration-agreement/")
+                expected = f"APPROVE {quote['mode']} {args.registrar} {args.domain} {quote['registration_cents']}"
+                return input(f"Type {expected} to accept these terms and authorize the purchase: ") == expected
+            print(json.dumps(DomainWorkflow(project, vault).approve(args.registrar, args.domain, confirm), indent=2))
         elif args.command == "enroll-mcp-token":
             if not any(s.provider == args.provider for s in project.downstreams):
                 raise PolicyError("Downstream provider not enrolled")

@@ -1,0 +1,15 @@
+{
+  "slug": "domain-demo",
+  "repository": "example/demo",
+  "variables": [],
+  "auto_create": [],
+  "domain": {
+    "registrars": ["porkbun", "cloudflare"],
+    "candidates": ["example.com", "example.net"],
+    "mode": "sandbox",
+    "cloudflare_account": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "max_registration_cents": 1500,
+    "max_renewal_cents": 2000,
+    "purchase_enabled": false
+  }
+}

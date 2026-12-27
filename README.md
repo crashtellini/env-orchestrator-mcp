@@ -9,7 +9,7 @@ policy can connect Supabase credential sources, Vercel, GitHub Actions
 environment secrets, isolated Cloudflare Workers, Cloudflare Pages preview configuration, Supabase Edge secrets, and local Git-ignored dotenv files. It can also initiate and
 verify a Vercel preview build from an explicitly enrolled GitHub branch.
 
-**v0.7.0 · Pre-1.0 · macOS owner setup · Network-free tests**
+**v0.8.0 · Pre-1.0 · macOS owner setup · Network-free tests**
 
 ## What works today
 
@@ -18,6 +18,7 @@ verify a Vercel preview build from an explicitly enrolled GitHub branch.
 | Project-scoped MCP server (stdio) | Implemented |
 | Multi-project FastAPI MCP gateway (loopback Streamable HTTP) | Implemented; authenticated protocol tests |
 | Downstream hosted MCP connectivity | Stripe, GitHub, Supabase, Vercel, Cloudflare; fixed profiles |
+| Porkbun and Cloudflare Registrar quotes, approved purchase, status | Implemented; mock-tested, sandbox/live paths; no DNS mutation |
 | Pilot onboarding, bulk dotenv import and readiness tool | Implemented; owner-reviewed private policies |
 | Infisical US Cloud source via Universal Auth | Implemented; exact single-secret read; mock-tested |
 | Stripe sandbox webhook → Pages preview signing secret | Implemented; fixed route/events, mock-tested |
@@ -76,6 +77,15 @@ flowchart TD
 
 No provider CLI is required. Discovery uses local Git metadata only. One-time owner enrollment is deliberate; all normal
 planning and synchronization happen through the MCP server.
+
+## Domain registration
+
+Give agents the choice of Porkbun or Cloudflare with one reusable manifest.
+`quote_domains` compares the enrolled candidates, `register_domain` executes
+the exact short-lived local-owner-approved registration, and `domain_status`
+checks the receipt. `orchestrate_launch_preview` composes a verified preview
+and a separately approved domain purchase. It does not attach the domain or
+publish production. See [Registrar setup and safeguards](docs/domains.md).
 
 ## One-call cross-platform environment setup
 

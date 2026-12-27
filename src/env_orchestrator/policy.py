@@ -93,6 +93,7 @@ class Project:
     infisical_project: str | None = None
     infisical_environments: tuple[tuple[str, str], ...] = ()
     infisical_path: str = "/"
+    domain: object = None
 
     def for_environment(self, environment: str, destination: str | None = None) -> tuple[Variable, ...]:
         valid_env(environment)
@@ -169,6 +170,8 @@ class Project:
             result["infisical"] = {"project_id": self.infisical_project,
                                    "environments": dict(self.infisical_environments),
                                    "secret_path": self.infisical_path}
+        if self.domain:
+            result["domain"] = self.domain.manifest()
         if self.local_files:
             result["local_env"] = {"files": dict(self.local_files)}
         if self.generated_rule:
@@ -200,7 +203,7 @@ def _scopes(raw, regex):
     return tuple(sorted(raw.items()))
 
 def parse_manifest(obj: dict) -> Project:
-    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "deployment", "auto_create", "variables", "downstream_mcp", "local_env", "auto_generated", "infisical"})
+    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "deployment", "auto_create", "variables", "downstream_mcp", "local_env", "auto_generated", "infisical", "domain"})
     try:
         slug, repository, target = obj["slug"], obj["repository"], obj.get("vercel", {})
         if not PROJECT.fullmatch(slug) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository) or repository.split("/")[1] in {".", ".."}:
@@ -373,9 +376,12 @@ def parse_manifest(obj: dict) -> Project:
             destinations = frozenset(raw_destinations)
             validate_destinations(name, envs, classification, destinations)
             variables.append(Variable(name, envs, source, classification, tuple(sorted(key_ids.items())), destinations))
-        if not (pid or provision_name or gh_envs or cf_workers or pages_project or local_files or edge_write or obj.get("downstream_mcp")):
+        if not (pid or provision_name or gh_envs or cf_workers or pages_project or local_files or edge_write or obj.get("downstream_mcp") or "domain" in obj):
             raise PolicyError("At least one destination must be enrolled")
         project = Project(slug, repository, pid, tid, auto, tuple(variables), tuple(sorted(refs.items())), provision_name, root, gh_envs, cf_account, cf_workers, deploy_branch, health_path, pages_account, pages_project)
+        from .registrar import parse_domain_policy
+        if "domain" in obj:
+            project = replace(project, domain=parse_domain_policy(obj["domain"]))
         from .downstream import parse_downstreams
         project = replace(project, local_files=local_files, generated_rule=rule, supabase_edge_write=edge_write, pages_deploy=pages_deploy,
                           infisical_project=infisical_project, infisical_environments=infisical_environments,

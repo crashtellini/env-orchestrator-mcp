@@ -16,8 +16,9 @@ from .deploy import PreviewDeployment, PagesPreviewDeployment
 from .local_env import LocalEnv
 from .reconcile import effective_variables, select_variables, blocked_variables
 from .pilot import local_readiness
+from .registrar import DomainWorkflow
 
-def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None, webhook_factory=None) -> FastMCP:
+def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None, webhook_factory=None, registrar_transport=None) -> FastMCP:
     options = {}
     if http_port is not None:
         options = {"stateless_http": True, "json_response": True, "streamable_http_path": "/",
@@ -25,11 +26,12 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
                    "transport_security": TransportSecuritySettings(
                        enable_dns_rebinding_protection=True,
                        allowed_hosts=[f"127.0.0.1:{http_port}"], allowed_origins=[])}
+    domains = DomainWorkflow(project, vault, registrar_transport)
     downstream = Gateway(project, vault, downstream_factory, webhook_factory)
     mcp = FastMCP("env-orchestrator", **options, instructions=(
         "Use project_status, discover_environment, plan_requested_variables and ensure_environment to resolve and distribute variables across enrolled platforms. For opted-in new projects use plan_provision then provision_project. sync_environment can create missing "
         "pre-authorized non-production variables; it never exposes values or changes production. "
-        "Existing values are not compared or intentionally overwritten. GitHub/Cloudflare require opt-in to non-atomic creates; use orchestrate_preview for pre-enrolled deployments."))
+        "Existing values are not compared or intentionally overwritten. GitHub/Cloudflare require opt-in to non-atomic creates; use orchestrate_preview for pre-enrolled deployments. Use quote_domains, register_domain and domain_status for exact owner-enrolled domains. Never attempt another registration after an uncertain result; local owner approval is required."))
     def provider(target, environment, destination):
         if destination == "local":
             return LocalEnv(target, environment)
@@ -173,6 +175,27 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
         finally:
             if instance is not None:
                 instance.close()
+    def domain_call(fn, *args):
+        try:
+            return fn(*args)
+        except (PolicyError, ProviderError, VaultError):
+            return {"state": "blocked_or_unavailable"}
+
+    @mcp.tool()
+    def quote_domains() -> dict:
+        """Compare available registration and renewal prices for enrolled candidates at both registrars; no purchases."""
+        return domain_call(domains.quotes)
+
+    @mcp.tool()
+    def register_domain(registrar: str, domain: str) -> dict:
+        """Register one exact approved domain, once. Requires a fresh local-owner approval for the quoted price; never retries an attempted purchase."""
+        return domain_call(domains.register, registrar, domain)
+
+    @mcp.tool()
+    def domain_status() -> dict:
+        """Check the recorded domain registration and poll pending/uncertain requests without buying again."""
+        return domain_call(domains.status)
+
     @mcp.tool()
     def discover_environment() -> dict:
         """Find static environment variable names in the enrolled local repository, never values."""
@@ -196,6 +219,7 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
         """Show the bound project, allowlisted environments and credential availability."""
         return {"project": project.slug, "repository": project.repository, "auto_create": sorted(project.auto_create),
             "provisioning": provisioning_status(project, vault),
+            "domain_registration": domains.enrollment(),
             "discovery_enrolled": bool(project.repository_root),
             "provider_enrolled": vault.exists(project.slug, "provider", "VERCEL_TOKEN"),
             "supabase_enrolled": vault.exists(project.slug, "provider", "SUPABASE_TOKEN"),
@@ -324,6 +348,28 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
                 result.get("status") != "present_unverified" for result in reconciliation["destinations"].values()):
             return {"state": "environment_not_ready", "reconciliation": reconciliation}
         return {"reconciliation": reconciliation, "deployment": deploy_preview()}
+    @mcp.tool()
+    async def orchestrate_launch_preview(registrar: str, domain: str) -> dict:
+        """Reconcile and verify an enrolled app preview, then register an owner-approved domain. Does not publish production or attach DNS. Repeat to poll a pending build/registration."""
+        if not project.domain:
+            return {"state": "domain_not_enrolled"}
+        try:
+            project.domain.check(registrar, domain)
+        except PolicyError:
+            return {"state": "blocked_or_unavailable"}
+        preview = await orchestrate_preview()
+        deployment = preview.get("deployment", {})
+        if (deployment.get("state") != "ready" or deployment.get("provider_build_ready") is not True
+                or not deployment.get("url") or (project.health_path and deployment.get("health") != "passed")):
+            return {"state": "preview_not_verified", "preview": preview}
+        registration = domain_call(domains.register, registrar, domain)
+        if registration.get("state") in {"pending", "uncertain", "action_required", "claimed"}:
+            registration = domain_call(domains.status)
+        return {"state": "preview_and_domain_ready" if (registration.get("state") == "registered"
+                    and registration.get("domain") == domain and registration.get("registrar") == registrar) else "domain_not_verified",
+                "preview": preview, "domain": registration, "production_published": False,
+                "domain_attached": False}
+
     @mcp.tool()
     def downstream_status() -> dict:
         """Show enrolled providers and fixed workflow actions; never return credentials or receipts."""

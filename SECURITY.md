@@ -55,3 +55,14 @@ non-production linkage, records the endpoint ID and separate signing secret
 atomically, and refuses existing URLs. Provider changes by external writers
 remain outside the local transaction boundary. Do not change a Pages
 production branch concurrently with a rebuild or webhook request.
+
+v0.8 adds dedicated registrar API credentials and domain-only policy grants.
+Purchases are separately authorized by an interactive local owner, for one
+exact quoted domain and registrar, and guarded by an immutable policy, short
+expiry, credential binding, fresh pricing and a local database claim. Unknown
+outcomes are never replayed; provider status reads may verify the result.
+Cloudflare has no atomic price cap on registration; the quoted price ceiling
+can race with the final provider charge. Porkbun's exact-cost request and
+prepaid balance constrain the purchase. Provider-side scopes, account defaults
+and spending limits remain the owner's responsibility. There is no renewal,
+DNS attachment or production publishing tool. See [domain docs](docs/domains.md).
