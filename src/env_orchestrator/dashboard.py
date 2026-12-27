@@ -8,6 +8,7 @@ from .onboarding import codex_config
 from .policy import load_manifest
 from .provision import provisioning_status
 from .vault import check_private_file
+from .reconcile import effective_variables
 
 ASSETS = {
     "/": ("text/html; charset=utf-8", """<!doctype html>
@@ -73,8 +74,9 @@ def snapshot(vault):
             project = load_manifest(path)
             if path.stem != project.slug:
                 raise ValueError()
+            project = effective_variables(project, vault)
             providers = {"vercel": bool(project.project_id or project.provision_name), "supabase": bool(project.supabase_refs),
-                         "github": bool(project.github_environments or project.deploy_branch), "cloudflare": bool(project.cloudflare_workers), "cloudflare_pages": bool(project.pages_project)}
+                         "github": bool(project.github_environments or project.deploy_branch), "cloudflare": bool(project.cloudflare_workers), "cloudflare_pages": bool(project.pages_project), "supabase_edge": project.supabase_edge_write}
             projects.append({"project": project.slug, "repository": project.repository,
                 "provisioning": provisioning_status(project, vault), "auto_create": sorted(project.auto_create),
                 "deploy_branch": project.deploy_branch,

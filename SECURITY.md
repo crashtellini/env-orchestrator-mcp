@@ -29,3 +29,18 @@ and ambiguous mutation outcomes block automatic replay. The owner must ensure
 provider-side project/account and sandbox key scope. The same-user local shell
 remains outside the trust boundary. Downstream OAuth acquisition and refresh
 are not implemented; no live accounts have been used for tests.
+
+v0.6 adds local dotenv files, bounded generated declarations, Supabase Edge
+Functions secrets, and preflight across all destinations. The scope grant for
+dynamic names is immutable, restricted to APP_ namespaces ending in _SECRET,
+and has a transactionally enforced per-project cap. The local adapter checks
+the exact Git origin, ignored/untracked status, owner permissions, and regular
+non-linked file identity; it never interprets a shell expression or returns a
+value. Plaintext local dotenv contents are visible to processes that can read the
+owner's files and must never be committed. File locking is advisory; concurrent
+non-cooperating editors are outside its guarantee. Supabase secrets receive the
+same explicit non-atomic-create grant and durable write-claim controls as
+GitHub/Cloudflare. Its inventory may contain provider values/digests; they are
+discarded. No live accounts were used. Cross-platform inventory preflight
+reduces inconsistent value generation, but existing values remain unverified
+and distributed writes are not a remote atomic transaction.

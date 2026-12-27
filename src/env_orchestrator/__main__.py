@@ -13,6 +13,8 @@ from .onboarding import draft, write_amendment, codex_config
 from .dashboard import run_dashboard
 from .local_gateway import serve as serve_gateway, config as gateway_config
 from .downstream import validate_token, PROFILES
+from .reconcile import effective_variables
+from .providers import reject_live_stripe, ProviderError
 
 def prompt_secret(label: str) -> str:
     if not sys.stdin.isatty():
@@ -40,16 +42,16 @@ def main():
     amendment.add_argument("manifest", type=Path)
     enroll = sub.add_parser("register")
     enroll.add_argument("manifest", type=Path)
-    for cmd in ("enroll-token", "enroll-value", "serve", "mcp-config", "enroll-mcp-token", "gateway-token", "gateway-config"):
+    for cmd in ("enroll-token", "enroll-value", "serve", "mcp-config", "enroll-mcp-token", "gateway-token", "gateway-config", "recover-generated-value"):
         p = sub.add_parser(cmd)
         p.add_argument("project")
         if cmd == "enroll-token":
-            p.add_argument("--provider", choices=["vercel", "supabase", "github", "cloudflare", "cloudflare_pages"], default="vercel")
+            p.add_argument("--provider", choices=["vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "supabase_edge"], default="vercel")
         if cmd == "enroll-mcp-token":
             p.add_argument("--provider", choices=sorted(PROFILES), required=True)
         if cmd == "gateway-config":
             p.add_argument("--port", type=int, default=8766)
-        if cmd == "enroll-value":
+        if cmd in {"enroll-value", "recover-generated-value"}:
             p.add_argument("environment")
             p.add_argument("name")
     args = parser.parse_args()
@@ -120,6 +122,8 @@ def main():
         elif args.command == "enroll-token":
             if args.provider == "vercel" and not (project.project_id or project.provision_name):
                 raise PolicyError("No Vercel integration registered")
+            if args.provider == "supabase_edge" and not project.supabase_edge_write:
+                raise PolicyError("No Supabase Edge Functions secret grant registered")
             if args.provider == "supabase" and not project.supabase_refs:
                 raise PolicyError("No Supabase integration registered")
             if args.provider == "github" and not (project.github_environments or project.deploy_branch):
@@ -131,6 +135,20 @@ def main():
             vault._write(project.slug, "provider", f"{args.provider.upper()}_TOKEN",
                          prompt_secret(f"{args.provider} management token: "), replace=True)
             print("Provider credential stored.")
+        elif args.command == "recover-generated-value":
+            project.assert_write(args.environment)
+            if not any(v.name == args.name and v.source == "generated"
+                       for v in effective_variables(project, vault).for_environment(args.environment)):
+                raise PolicyError("Not an approved generated secret")
+            if vault.exists(project.slug, args.environment, args.name):
+                raise VaultError("Canonical value already exists; refusing replacement")
+            if not sys.stdin.isatty() or input(f"Recover existing canonical value for {args.name}? Type the project slug: ") != project.slug:
+                raise PolicyError("Owner confirmation required")
+            value = prompt_secret("Existing value: ")
+            reject_live_stripe(value)
+            if not vault._write(project.slug, args.environment, args.name, value):
+                raise VaultError("Canonical value already exists; refusing replacement")
+            print("Canonical value recovered without remote writes.")
         elif args.command == "enroll-value":
             valid_env(args.environment)
             if not any(v.name == args.name and v.source == "vault" for v in project.for_environment(args.environment)):
@@ -139,7 +157,7 @@ def main():
             print("Credential stored.")
         elif args.command == "serve":
             build_server(project, vault).run(transport="stdio")
-    except (VaultError, PolicyError, OSError, ValueError) as exc:
+    except (VaultError, PolicyError, ProviderError, OSError, ValueError) as exc:
         # No tracebacks, paths from provider, or raw secret values in errors.
         print("Operation failed: inspect enrollment, manifest, keychain, and state permissions.", file=sys.stderr)
         raise SystemExit(1) from None

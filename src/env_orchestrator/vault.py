@@ -67,6 +67,9 @@ class Vault:
                 nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, version INTEGER NOT NULL,
                 PRIMARY KEY(project, environment, name)
             );
+            CREATE TABLE IF NOT EXISTS generated_declarations (
+                project TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(project,name)
+            );
             CREATE TABLE IF NOT EXISTS provisions (
                 project TEXT PRIMARY KEY, team TEXT NOT NULL, name TEXT NOT NULL,
                 state TEXT NOT NULL, provider_id TEXT
@@ -118,6 +121,28 @@ class Vault:
             return bool(cursor.rowcount)
     def generate_once(self, project, environment, name) -> None:
         self._write(project, environment, name, secrets.token_urlsafe(32))
+    def generated_names(self, project):
+        with closing(self._connect()) as db:
+            return tuple(row[0] for row in db.execute(
+                "SELECT name FROM generated_declarations WHERE project=? ORDER BY name", (project,)))
+
+    def declare_generated(self, project, names):
+        """Atomic bounded enrollment from an immutable owner namespace."""
+        rule = project.generated_rule
+        names = set(names)
+        if not rule or any(not rule.matches(name) for name in names):
+            raise VaultError("Invalid generated variable request")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = {row[0] for row in db.execute(
+                "SELECT name FROM generated_declarations WHERE project=?", (project.slug,))}
+            if len(existing | names) > rule.limit:
+                raise VaultError("Generated variable budget exhausted")
+            for name in sorted(names - existing):
+                db.execute("INSERT INTO generated_declarations VALUES (?, ?)", (project.slug, name))
+                db.execute("INSERT INTO audit(project,environment,name,action) VALUES (?,?,?,?)",
+                           (project.slug, "policy", name, "generated_declared"))
+
     def audit(self, project, environment, name, action):
         with closing(self._connect()) as db, db:
             db.execute("INSERT INTO audit(project,environment,name,action) VALUES (?,?,?,?)",

@@ -6,6 +6,20 @@ from .policy import Variable
 class ProviderError(RuntimeError):
     """Sanitized provider failure; never include raw responses or credential values."""
 
+def reject_live_stripe(value):
+    # A narrow defense against accidentally routing an obvious live-mode
+    # Stripe credential to a non-production target. No provider secrets in errors.
+    if value.startswith(("sk_live_", "rk_live_", "pk_live_")):
+        raise ProviderError("Live Stripe credentials are not permitted in non-production")
+
+
+def validate_runtime_value(variable, value):
+    reject_live_stripe(value)
+    if (variable.classification == "public" and value.startswith(
+            ("sk_test_", "rk_test_", "whsec_", "sb_secret_", "ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_"))):
+        raise ProviderError("Recognized private credential cannot be routed as public configuration")
+
+
 @dataclass(frozen=True)
 class ObservedVariable:
     name: str

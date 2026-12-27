@@ -2,7 +2,7 @@
 import httpx
 from .policy import Project, Variable
 
-from .providers import ObservedVariable, ProviderError
+from .providers import ObservedVariable, ProviderError, validate_runtime_value
 
 class Vercel:
     def __init__(self, project: Project, token: str, *, transport=None):
@@ -55,6 +55,7 @@ class Vercel:
         self.project.assert_write(environment)
         if variable not in self.project.for_environment(environment, "vercel"):
             raise ProviderError("Variable outside approved manifest")
+        validate_runtime_value(variable, value)
         private_preview = variable.classification == "secret" and environment == "preview"
         kind = "sensitive" if private_preview else "encrypted"
         visibility = "secret" if private_preview else "config"

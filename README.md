@@ -6,10 +6,10 @@ Manage environment-variable dependencies with a project-scoped MCP server. It
 uses provider APIs directly, fills missing variables in pre-authorized
 environments, and never exposes their values as MCP outputs. A single project
 policy can connect Supabase credential sources, Vercel, GitHub Actions
-environment secrets, isolated Cloudflare Workers and Cloudflare Pages preview configuration. It can also initiate and
+environment secrets, isolated Cloudflare Workers, Cloudflare Pages preview configuration, Supabase Edge secrets, and local Git-ignored dotenv files. It can also initiate and
 verify a Vercel preview build from an explicitly enrolled GitHub branch.
 
-**v0.5.0 · Pre-1.0 · macOS owner setup · Network-free tests**
+**v0.6.0 · Pre-1.0 · macOS owner setup · Network-free tests**
 
 ## What works today
 
@@ -23,6 +23,10 @@ verify a Vercel preview build from an explicitly enrolled GitHub branch.
 | AES-256-GCM encrypted SQLite vault, macOS Keychain master key | Implemented |
 | Dry-run metadata inventory and missing-only reconciliation | Implemented |
 | Automatically generate declared private secrets | Implemented |
+| Bounded agent-requested APP_*_SECRET names | Implemented; owner namespace grant |
+| One-call cross-platform ensure_environment | Implemented; preflights all targets and auto-resolves approved downstream exports |
+| Git-ignored local dotenv import and append | Implemented; owner-only file tests |
+| Supabase Edge Functions secret destination | Implemented; non-atomic opt-in; mock-tested |
 | Vercel direct REST integration | Implemented; mocked tests, not live-verified |
 | Audit events without credential values | Implemented |
 | Supabase → Vercel credential resolution | Implemented; mocked tests, not live-verified |
@@ -57,6 +61,8 @@ flowchart TD
     D -->|Sealed box| L[GitHub environment secrets]
     D -->|Secret binding| M[Cloudflare Workers]
     D -->|Preview config| P[Cloudflare Pages]
+    D -->|Custom secrets| S[Supabase Edge Functions]
+    D -->|Missing-only append or approved import| U[Local dotenv]
     D --> H[Sanitized audit log]
     B --> N[Preview deployment and verification]
     N --> G
@@ -66,6 +72,21 @@ flowchart TD
 
 No provider CLI is required. Discovery uses local Git metadata only. One-time owner enrollment is deliberate; all normal
 planning and synchronization happen through the MCP server.
+
+## One-call cross-platform environment setup
+
+Ask an agent to call `ensure_environment("preview", ["APP_SESSION_SECRET",
+"NEXT_PUBLIC_SUPABASE_URL"])`. With the project enrolled, it can generate
+new app-owned secrets in an owner-approved bounded namespace, resolve known
+provider values, import an exact existing local dotenv value, or materialize
+an approved downstream Stripe export, then distribute them to every enrolled
+destination. No manual copying, provider CLI, or model-visible values.
+
+Use [the autonomous environment guide](docs/autonomous-environment.md) and
+[example manifest](examples/autonomous-env.json) for local, Vercel, GitHub,
+Cloudflare Workers/Pages and Supabase Edge Functions setup. All writes are
+limited to enrolled development/preview resources; an unknown source or
+destination blocks the affected variable rather than guessing a value.
 
 ## Local shared MCP gateway
 
@@ -157,6 +178,8 @@ cannot be switched by a tool call. Agent tools:
 | `sync_environment(environment, destination="vercel")` | Create missing approved variables at one destination |
 | `plan_all(environment)` | Plan across all declared destinations |
 | `sync_all(environment)` | Resolve and synchronize missing variables across approved destinations |
+| `plan_requested_variables(environment, names?)` | Preflight selected names (or all) without changes |
+| `ensure_environment(environment, names?)` | Materialize approved sources, bounded generated names, and required downstream exports; distribute to all enrolled targets |
 | `plan_deployment()` | Verify existing linked project and enrolled preview branch |
 | `deploy_preview()` | Request preview build once per resolved commit, after environment checks |
 | `verify_deployment()` | Poll recorded deployment; optional safe HTTP health check |
@@ -192,8 +215,9 @@ static environment references. Real dotenv files are excluded; symlinks,
 oversized files and nonregular files are skipped. It does not return source
 lines or values. Dynamic references and unsupported languages/frameworks may
 be missed, so discovery is advisory, not a proof of completeness. It never
-extends the variable allowlist. Unknown variables need an owner-enrolled
-policy amendment before the agent can write them.
+extends the variable allowlist by itself. Unknown variables need an owner-enrolled
+policy amendment, except new generated app-secret names that match an explicitly
+enrolled namespace grant.
 
 ### Cross-platform example: Supabase → Vercel
 
@@ -240,7 +264,7 @@ See [examples/multi-provider.json](examples/multi-provider.json) for a complete
 example. The same locally encrypted source value can be reused across its
 declared destinations **within one project and environment only**. Each
 variable has optional `destinations` (defaults to `["vercel"]`). A GitHub-,
-Cloudflare Workers-, or Pages-only project may omit the Vercel section entirely.
+Cloudflare Workers-, Pages-, Supabase Edge-, or local-only project may omit the Vercel section entirely.
 
 Enroll narrowly scoped API tokens using the owner terminal:
 

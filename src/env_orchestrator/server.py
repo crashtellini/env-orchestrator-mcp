@@ -1,4 +1,6 @@
 """MCP surface bound to one owner-approved project at startup."""
+import json
+from dataclasses import replace
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from .downstream import Gateway
@@ -9,8 +11,10 @@ from .vercel import Vercel
 from .providers import ProviderError
 from .provision import VercelProjects, effective_project, plan_provision as project_plan, provision, provisioning_status
 from .discovery import discover
-from .destinations import GitHubSecrets, CloudflareWorkers, CloudflarePages
+from .destinations import GitHubSecrets, CloudflareWorkers, CloudflarePages, SupabaseEdgeSecrets
 from .deploy import PreviewDeployment
+from .local_env import LocalEnv
+from .reconcile import effective_variables, select_variables, blocked_variables
 
 def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None) -> FastMCP:
     options = {}
@@ -22,16 +26,20 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
                        allowed_hosts=[f"127.0.0.1:{http_port}"], allowed_origins=[])}
     downstream = Gateway(project, vault, downstream_factory)
     mcp = FastMCP("env-orchestrator", **options, instructions=(
-        "Use project_status, discover_environment, and plan_environment. For opted-in new projects use plan_provision then provision_project. sync_environment can create missing "
+        "Use project_status, discover_environment, plan_requested_variables and ensure_environment to resolve and distribute variables across enrolled platforms. For opted-in new projects use plan_provision then provision_project. sync_environment can create missing "
         "pre-authorized non-production variables; it never exposes values or changes production. "
         "Existing values are not compared or intentionally overwritten. GitHub/Cloudflare require opt-in to non-atomic creates; use orchestrate_preview for pre-enrolled deployments."))
     def provider(target, environment, destination):
+        if destination == "local":
+            return LocalEnv(target, environment)
         if destination_factory is not None:
             return destination_factory(target, environment, destination)
         if destination == "vercel":
             if provider_factory is not None:
                 return provider_factory()
             return Vercel(target, vault._read(project.slug, "provider", "VERCEL_TOKEN"))
+        if destination == "supabase_edge":
+            return SupabaseEdgeSecrets(target, vault, environment, vault._read(project.slug, "provider", "SUPABASE_EDGE_TOKEN"))
         if destination == "github":
             return GitHubSecrets(target, vault, environment, vault._read(project.slug, "provider", "GITHUB_TOKEN"))
         if destination == "cloudflare":
@@ -39,18 +47,19 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
         if destination == "cloudflare_pages":
             return CloudflarePages(target, vault, environment, vault._read(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"))
         raise PolicyError("Unknown destination")
-    def execute(fn, environment: str, destination: str = "vercel"):
+    def execute(fn, environment: str, destination: str = "vercel", selected=None):
         instance = None
         resolver = None
         try:
             valid_env(environment)
+            selected = selected if selected is not None else effective_variables(project, vault)
             if destination not in DESTINATIONS:
                 raise PolicyError("Unknown destination")
             if destination != "vercel":
-                project.scope(destination, environment)
+                selected.scope(destination, environment)
             if fn is sync:
-                project.assert_write(environment)
-            target = effective_project(project, vault) if destination == "vercel" else project
+                selected.assert_write(environment)
+            target = effective_project(selected, vault) if destination == "vercel" else selected
             instance = provider(target, environment, destination)
             if fn is sync and source_factory is not None:
                 resolver = source_factory()
@@ -63,15 +72,65 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
                 instance.close()
             if resolver is not None:
                 resolver.close()
+    def inventory_for(selected, environment):
+        return {d: execute(plan, environment, d, selected) for d in selected.destinations_for(environment)}
+
+    def batch_sync(selected, environment, only_destination=None):
+        selected.assert_write(environment)
+        inventory = inventory_for(selected, environment)
+        blocked = blocked_variables(selected, vault, environment, inventory)
+        eligible = replace(selected, variables=tuple(v for v in selected.variables if v.name not in blocked))
+        destinations = {}
+        for d in selected.destinations_for(environment):
+            if only_destination is not None and d != only_destination:
+                continue
+            scoped_blocks = [{"name": v.name, "reason": blocked[v.name]}
+                             for v in selected.for_environment(environment, d) if v.name in blocked]
+            if eligible.for_environment(environment, d):
+                response = execute(sync, environment, d, eligible)
+            else:
+                response = {"status": "partial", "changes": [], "verification": []}
+            if scoped_blocks:
+                response["blocked"] = response.get("blocked", []) + scoped_blocks
+                response["verification"] = response.get("verification", []) + [
+                    row for row in inventory[d].get("items", []) if row["name"] in blocked]
+                if response.get("status") == "present_unverified":
+                    response["status"] = "partial"
+            destinations[d] = response
+        return {"project": project.slug, "environment": environment, "destinations": destinations,
+                "blocked_variables": blocked}
+
     def all_destinations(fn, environment):
         try:
             valid_env(environment)
+            selected = effective_variables(project, vault)
             if fn is sync:
-                project.assert_write(environment)
+                return batch_sync(selected, environment)
             return {"project": project.slug, "environment": environment,
-                    "destinations": {d: execute(fn, environment, d) for d in project.destinations_for(environment)}}
-        except PolicyError:
+                    "destinations": inventory_for(selected, environment)}
+        except (PolicyError, VaultError):
             return {"status": "blocked_or_unavailable"}
+
+    def downstream_export(name):
+        for spec in project.downstreams:
+            for action in spec.actions:
+                if action.export == name:
+                    return spec, action
+        return None
+
+    async def materialize_export(name):
+        binding = downstream_export(name)
+        if not binding:
+            return {"state": "unavailable"}
+        spec, action = binding
+        # Action graph is owner-fixed; a price can depend only on a preceding product.
+        if action.operation == "create_price":
+            parent = json.loads(action.args_json)["product_from"]
+            result = await downstream.run(spec.provider, parent)
+            if result.get("state") != "complete":
+                return result
+        return await downstream.run(spec.provider, action.name)
+
     def deployment_adapter():
         if not project.deploy_branch:
             raise PolicyError("Deployment is not enrolled")
@@ -113,7 +172,10 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
     def discover_environment() -> dict:
         """Find static environment variable names in the enrolled local repository, never values."""
         try:
-            return discover(project)
+            result = discover(effective_variables(project, vault))
+            rule = project.generated_rule
+            result["auto_generated_candidates"] = [n for n in result["undeclared"] if rule and rule.matches(n)]
+            return result
         except (PolicyError, OSError):
             return {"status": "blocked_or_unavailable", "message": "Check repository enrollment and checkout."}
     @mcp.tool()
@@ -133,6 +195,7 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             "provider_enrolled": vault.exists(project.slug, "provider", "VERCEL_TOKEN"),
             "supabase_enrolled": vault.exists(project.slug, "provider", "SUPABASE_TOKEN"),
             "supabase_environments": sorted(dict(project.supabase_refs)),
+            "supabase_edge_enrolled": project.supabase_edge_write and vault.exists(project.slug, "provider", "SUPABASE_EDGE_TOKEN"),
             "github_environments": dict(project.github_environments),
             "github_enrolled": vault.exists(project.slug, "provider", "GITHUB_TOKEN"),
             "cloudflare_workers": dict(project.cloudflare_workers),
@@ -140,16 +203,23 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             "deployment_branch": project.deploy_branch,
             "cloudflare_pages_project": project.pages_project,
             "cloudflare_pages_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"),
+            "local_files": dict(project.local_files),
+            "auto_generated": project.generated_rule.manifest() if project.generated_rule else None,
             "variables": [{"name": v.name, "source": v.source, "environments": sorted(v.environments),
-                           "classification": v.classification, "destinations": sorted(v.destinations)} for v in project.variables]}
+                           "classification": v.classification, "destinations": sorted(v.destinations)} for v in effective_variables(project, vault).variables]}
     @mcp.tool()
     def plan_environment(environment: str, destination: str = "vercel") -> dict:
-        """Inspect Vercel metadata and produce a safe, read-only reconciliation plan."""
+        """Inspect enrolled destination metadata and produce a safe, read-only reconciliation plan."""
         return execute(plan, environment, destination)
     @mcp.tool()
     def sync_environment(environment: str, destination: str = "vercel") -> dict:
         """Resolve provider-sourced credentials and autonomously create approved missing variables."""
-        return execute(sync, environment, destination)
+        try:
+            selected = effective_variables(project, vault)
+            result = batch_sync(selected, environment, only_destination=destination)
+            return result["destinations"].get(destination, {"status": "blocked_or_unavailable"})
+        except (PolicyError, VaultError):
+            return {"status": "blocked_or_unavailable"}
     @mcp.tool()
     def plan_all(environment: str) -> dict:
         """Plan all enrolled destinations for the chosen environment without writes."""
@@ -158,6 +228,54 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
     def sync_all(environment: str) -> dict:
         """Synchronize missing declared variables across all enrolled destinations."""
         return all_destinations(sync, environment)
+    @mcp.tool()
+    def plan_requested_variables(environment: str, names: list[str] | None = None) -> dict:
+        """Preflight named variables (or all enrolled variables) across every destination. No writes."""
+        try:
+            selected = select_variables(project, vault, environment, names)
+            if not selected.for_environment(environment):
+                return {"status": "nothing_enrolled"}
+            inventory = inventory_for(selected, environment)
+            blocked = blocked_variables(selected, vault, environment, inventory)
+            return {"project": project.slug, "environment": environment, "destinations": inventory,
+                    "blocked_variables": blocked,
+                    "downstream_candidates": [name for name, reason in blocked.items()
+                        if environment == "preview" and reason == "needs_canonical_source"
+                        and downstream_export(name) and not any(row.get("name") == name and row.get("action") == "present_unverified"
+                            for entry in inventory.values() for row in entry.get("items", []))]}
+        except (PolicyError, VaultError):
+            return {"status": "blocked_or_unavailable"}
+
+    @mcp.tool()
+    async def ensure_environment(environment: str, names: list[str] | None = None) -> dict:
+        """Create and distribute approved missing values across platforms; can generate APP_*_SECRET names within an owner-enrolled namespace and run required downstream exports. Never accepts or returns values."""
+        try:
+            selected = select_variables(project, vault, environment, names, declare=True)
+            if not selected.for_environment(environment):
+                return {"status": "nothing_enrolled"}
+            inventory = inventory_for(selected, environment)
+            blocked = blocked_variables(selected, vault, environment, inventory)
+            downstream_results = {}
+            if environment == "preview":
+                for name, reason in blocked.items():
+                    if reason != "needs_canonical_source" or not downstream_export(name):
+                        continue
+                    # A new downstream object cannot replace a possibly different
+                    # existing value in a write-only destination.
+                    if any(row.get("name") == name and row.get("action") == "present_unverified"
+                           for entry in inventory.values() for row in entry.get("items", [])):
+                        downstream_results[name] = {"state": "existing_value_without_canonical_source"}
+                        continue
+                    downstream_results[name] = await materialize_export(name)
+            result = batch_sync(selected, environment)
+            result["downstream"] = downstream_results
+            result["status"] = ("present_unverified" if all(
+                entry.get("status") == "present_unverified" for entry in result["destinations"].values())
+                else "partial")
+            return result
+        except (PolicyError, VaultError):
+            return {"status": "blocked_or_unavailable"}
+
     @mcp.tool()
     def plan_deployment() -> dict:
         """Verify the linked existing Vercel project and pinned preview branch before deployment."""

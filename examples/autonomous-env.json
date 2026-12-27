@@ -1,0 +1,39 @@
+{
+  "slug": "example-app",
+  "repository": "example/example-app",
+  "repository_root": "/absolute/path/to/example-app",
+  "auto_create": ["preview"],
+  "vercel": {"project_id": "prj_EXAMPLE", "team_id": "team_EXAMPLE"},
+  "github": {"environments": {"preview": "staging"}, "allow_nonatomic_create": true},
+  "cloudflare": {
+    "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "workers": {"preview": "example-preview"},
+    "allow_nonatomic_create": true,
+    "allow_worker_release": true
+  },
+  "cloudflare_pages": {
+    "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "project_name": "example-pages",
+    "allow_nonatomic_create": true,
+    "allow_preview_config": true
+  },
+  "supabase": {
+    "project_refs": {"preview": "pppppppppppppppppppp", "production": "qqqqqqqqqqqqqqqqqqqq"},
+    "allow_nonatomic_secret_create": true
+  },
+  "local_env": {"files": {"preview": ".env.preview.local"}},
+  "auto_generated": {
+    "prefix": "APP_",
+    "environments": ["preview"],
+    "destinations": ["local", "vercel", "github", "cloudflare", "cloudflare_pages", "supabase_edge"],
+    "limit": 16
+  },
+  "variables": [
+    {"name": "SERVICE_TOKEN", "environments": ["preview"], "source": "local_env", "classification": "secret",
+      "destinations": ["vercel", "github", "cloudflare", "cloudflare_pages", "supabase_edge"]},
+    {"name": "NEXT_PUBLIC_SUPABASE_URL", "environments": ["preview"], "source": "supabase_url", "classification": "public",
+      "destinations": ["local", "vercel", "cloudflare_pages"]},
+    {"name": "NEXT_PUBLIC_SUPABASE_ANON_KEY", "environments": ["preview"], "source": "supabase_publishable", "classification": "public",
+      "destinations": ["local", "vercel", "cloudflare_pages"]}
+  ]
+}

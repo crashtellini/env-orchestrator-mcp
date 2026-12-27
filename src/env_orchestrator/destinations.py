@@ -6,7 +6,7 @@ overwrite, and require owner opt-in to the residual external-writer race.
 import base64
 import httpx
 from .policy import NAME, Project, PolicyError
-from .providers import ObservedVariable, ProviderError
+from .providers import ObservedVariable, ProviderError, validate_runtime_value
 
 
 def sealed_box(public_key, value):
@@ -58,6 +58,7 @@ class ScopedDestination:
         if (environment != self.environment or variable not in
                 self.project.for_environment(environment, self.destination)):
             raise ProviderError("Variable outside approved destination")
+        validate_runtime_value(variable, value)
         if any(r.name == variable.name for r in self.list()):
             raise ProviderError("Existing binding must not be overwritten")
         op = "create:" + variable.name
@@ -220,3 +221,36 @@ class CloudflarePages(ScopedDestination):
         self._result(self.request("PATCH", self.prefix,
             payload={"deployment_configs": {"preview": {"env_vars": {
                 variable.name: {"type": kind, "value": value}}}}}))
+
+
+class SupabaseEdgeSecrets(ScopedDestination):
+    """Missing-only custom Edge Function secrets on an isolated hosted project."""
+    destination = "supabase_edge"
+
+    def __init__(self, project, vault, environment, token, *, transport=None):
+        super().__init__(project, vault, environment, token, base_url="https://api.supabase.com",
+                         transport=transport)
+        self.prefix = f"/v1/projects/{self.scope_name}/secrets"
+        self.ledger_scope = f"supabase-edge:{self.scope_name}"
+
+    def list(self):
+        response = self.request("GET", self.prefix)
+        try:
+            rows = response.json()
+        except ValueError:
+            raise ProviderError("Invalid Supabase secret inventory") from None
+        if not isinstance(rows, list) or 'rel="next"' in response.headers.get("link", ""):
+            raise ProviderError("Incomplete Supabase secret inventory")
+        result = {}
+        for row in rows:
+            name = row.get("name") if isinstance(row, dict) else None
+            if not isinstance(name, str) or not NAME.fullmatch(name) or name in result:
+                raise ProviderError("Invalid Supabase secret metadata")
+            # The API may include a value or digest. Discard it unconditionally.
+            result[name] = ObservedVariable(name, frozenset({self.environment}), False)
+        return tuple(result.values())
+
+    def write(self, variable, value):
+        if variable.name.upper().startswith("SUPABASE_") or variable.classification != "secret":
+            raise ProviderError("Reserved or nonsecret Supabase variable")
+        self.request("POST", self.prefix, expected=(201,), payload=[{"name": variable.name, "value": value}])

@@ -45,11 +45,15 @@ def additive_amend(old, new):
         a, b = getattr(old, name), getattr(new, name)
         if a != b and not (name in {"repository_root", "cloudflare_account", "deploy_branch", "health_path", "pages_account", "pages_project"} and a is None):
             raise PolicyError("Existing identity or scope cannot change")
-    for field in ("supabase_refs", "github_environments", "cloudflare_workers"):
+    for field in ("supabase_refs", "github_environments", "cloudflare_workers", "local_files"):
         if not set(getattr(old, field)) <= set(getattr(new, field)):
             raise PolicyError("Existing provider scope cannot change")
     if not old.auto_create <= new.auto_create:
         raise PolicyError("Amendment must be additive; stop server before revoking policy")
+    if old.supabase_edge_write and not new.supabase_edge_write:
+        raise PolicyError("Existing Supabase secret grant cannot change")
+    if old.generated_rule and old.generated_rule != new.generated_rule:
+        raise PolicyError("Generated application-secret rule cannot change once enrolled")
     new_vars = {v.name: v for v in new.variables}
     for v in old.variables:
         nv = new_vars.get(v.name)
