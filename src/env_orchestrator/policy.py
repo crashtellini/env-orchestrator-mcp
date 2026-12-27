@@ -94,6 +94,7 @@ class Project:
     infisical_environments: tuple[tuple[str, str], ...] = ()
     infisical_path: str = "/"
     domain: object = None
+    launch: object = None
 
     def for_environment(self, environment: str, destination: str | None = None) -> tuple[Variable, ...]:
         valid_env(environment)
@@ -170,6 +171,8 @@ class Project:
             result["infisical"] = {"project_id": self.infisical_project,
                                    "environments": dict(self.infisical_environments),
                                    "secret_path": self.infisical_path}
+        if self.launch:
+            result["launch"] = self.launch.manifest()
         if self.domain:
             result["domain"] = self.domain.manifest()
         if self.local_files:
@@ -203,7 +206,7 @@ def _scopes(raw, regex):
     return tuple(sorted(raw.items()))
 
 def parse_manifest(obj: dict) -> Project:
-    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "deployment", "auto_create", "variables", "downstream_mcp", "local_env", "auto_generated", "infisical", "domain"})
+    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "deployment", "auto_create", "variables", "downstream_mcp", "local_env", "auto_generated", "infisical", "domain", "launch"})
     try:
         slug, repository, target = obj["slug"], obj["repository"], obj.get("vercel", {})
         if not PROJECT.fullmatch(slug) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository) or repository.split("/")[1] in {".", ".."}:
@@ -386,7 +389,11 @@ def parse_manifest(obj: dict) -> Project:
         project = replace(project, local_files=local_files, generated_rule=rule, supabase_edge_write=edge_write, pages_deploy=pages_deploy,
                           infisical_project=infisical_project, infisical_environments=infisical_environments,
                           infisical_path=infisical_path)
-        return replace(project, downstreams=parse_downstreams(obj.get("downstream_mcp", {}), project))
+        project = replace(project, downstreams=parse_downstreams(obj.get("downstream_mcp", {}), project))
+        if "launch" in obj:
+            from .launch_policy import parse_launch
+            project = replace(project, launch=parse_launch(obj["launch"], project))
+        return project
     except (KeyError, TypeError):
         raise PolicyError("Invalid project manifest") from None
 

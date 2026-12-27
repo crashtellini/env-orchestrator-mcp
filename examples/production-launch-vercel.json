@@ -1,0 +1,81 @@
+{
+  "slug": "demo",
+  "repository": "example/demo",
+  "variables": [],
+  "auto_create": [],
+  "supabase": {
+    "project_refs": {
+      "production": "pppppppppppppppppppp"
+    }
+  },
+  "domain": {
+    "registrars": [
+      "porkbun",
+      "cloudflare"
+    ],
+    "candidates": [
+      "example.com"
+    ],
+    "mode": "live",
+    "purchase_enabled": true,
+    "max_registration_cents": 1500,
+    "max_renewal_cents": 2000,
+    "cloudflare_account": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "vercel": {
+    "project_id": "prj_example",
+    "team_id": "team_example"
+  },
+  "launch": {
+    "provider": "vercel",
+    "branch": "main",
+    "commit": "0000000000000000000000000000000000000000",
+    "apex": "example.com",
+    "hostname": "example.com",
+    "registration": "porkbun",
+    "dns_provider": "porkbun",
+    "health_path": "/health",
+    "allow_production_launch": true,
+    "variables": [
+      {
+        "name": "PUBLIC_APP_URL",
+        "source": "domain_url",
+        "classification": "public"
+      },
+      {
+        "name": "NEXT_PUBLIC_SUPABASE_URL",
+        "source": "supabase_url",
+        "classification": "public"
+      },
+      {
+        "name": "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+        "source": "supabase_publishable",
+        "classification": "public"
+      },
+      {
+        "name": "APP_SESSION_SECRET",
+        "source": "generated",
+        "classification": "secret"
+      },
+      {
+        "name": "STRIPE_SECRET_KEY",
+        "source": "vault",
+        "classification": "secret"
+      },
+      {
+        "name": "STRIPE_WEBHOOK_SECRET",
+        "source": "stripe_webhook",
+        "classification": "secret"
+      }
+    ],
+    "stripe_webhook": {
+      "path": "/api/stripe/webhook",
+      "events": [
+        "checkout.session.completed"
+      ],
+      "variable": "STRIPE_WEBHOOK_SECRET"
+    },
+    "accept_existing": [],
+    "replace_default_parking": true
+  }
+}

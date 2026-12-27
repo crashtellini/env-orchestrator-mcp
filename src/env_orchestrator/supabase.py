@@ -31,6 +31,15 @@ class Supabase:
         self.project.assert_write(environment)
         if variable not in self.project.for_environment(environment) or variable.source not in SUPABASE_SOURCES:
             raise ProviderError("Credential source outside approved policy")
+        return self._resolve_at(variable, environment)
+
+    def resolve_launch(self, variable):
+        if (not self.project.launch or variable not in self.project.launch.variables
+                or variable.source not in SUPABASE_SOURCES):
+            raise ProviderError("Production source outside launch policy")
+        return self._resolve_at(variable, "production")
+
+    def _resolve_at(self, variable, environment):
         ref = self.project.supabase_ref(environment)
         if variable.source == "supabase_url":
             return f"https://{ref}.supabase.co"

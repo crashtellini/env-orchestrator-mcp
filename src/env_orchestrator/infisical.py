@@ -35,6 +35,16 @@ class Infisical:
         if (not scope or not self.project.infisical_project or variable.source != "infisical"
                 or variable not in self.project.for_environment(environment)):
             raise ProviderError("Infisical source outside approved policy")
+        return self._resolve_at(variable, self.project.infisical_project, scope, self.project.infisical_path)
+
+    def resolve_launch(self, variable):
+        launch = self.project.launch
+        if not launch or variable not in launch.variables or variable.source != "infisical" or not launch.infisical_project:
+            raise ProviderError("Production Infisical source outside launch policy")
+        return self._resolve_at(variable, launch.infisical_project, launch.infisical_environment,
+                                launch.infisical_path, production=True)
+
+    def _resolve_at(self, variable, project_id, scope, path, *, production=False):
         # Authenticate separately for each resolution. Never persist the short-lived
         # access token or accept agent-supplied paths, URLs, project IDs or values.
         login = self._json("POST", "/api/v1/auth/universal-auth/login",
@@ -44,19 +54,19 @@ class Infisical:
             raise ProviderError("Invalid Infisical access token")
         data = self._json("GET", f"/api/v4/secrets/{variable.name}",
                           headers={"Authorization": "Bearer " + token},
-                          params={"projectId": self.project.infisical_project,
-                                  "environment": scope, "secretPath": self.project.infisical_path,
+                          params={"projectId": project_id,
+                                  "environment": scope, "secretPath": path,
                                   "type": "shared", "viewSecretValue": "true",
                                   "expandSecretReferences": "false", "includeImports": "false"})
         row = data.get("secret")
         if not isinstance(row, dict) or (
                 row.get("workspace"), row.get("environment"), row.get("secretPath"),
                 row.get("secretKey"), row.get("type"), row.get("secretValueHidden")) != (
-                self.project.infisical_project, scope, self.project.infisical_path,
+                project_id, scope, path,
                 variable.name, "shared", False):
             raise ProviderError("Infisical secret identity or visibility mismatch")
         value = row.get("secretValue")
         if not isinstance(value, str) or not value or len(value) > 65536 or "${" in value or value == "<hidden-by-infisical>":
             raise ProviderError("Infisical value missing or unresolved reference")
-        validate_runtime_value(variable, value)
+        validate_runtime_value(variable, value, production_launch=production)
         return value

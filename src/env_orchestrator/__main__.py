@@ -17,6 +17,8 @@ from .reconcile import effective_variables
 from .pilot import prepare_pilot, bulk_import, local_readiness
 from .providers import reject_live_stripe, ProviderError
 from .registrar import DomainWorkflow, credential_names, validate_credentials
+from .launch import ProductionLaunch, credential_spec, validate_launch_credential, VALUE_ENV, CREDENTIAL_ENV
+from .providers import validate_runtime_value
 
 def prompt_secret(label: str) -> str:
     if not sys.stdin.isatty():
@@ -94,6 +96,15 @@ def main():
     approval.add_argument("project")
     approval.add_argument("registrar", choices=["porkbun", "cloudflare"])
     approval.add_argument("domain")
+    launch_approval = sub.add_parser("approve-launch", help="Locally authorize one exact production Git commit and policy")
+    launch_approval.add_argument("project")
+    launch_value = sub.add_parser("enroll-launch-value", help="Enroll one missing production-only vault value")
+    launch_value.add_argument("project")
+    launch_value.add_argument("name")
+    launch_credential = sub.add_parser("enroll-launch-credential", help="Enroll dedicated production management credentials")
+    launch_credential.add_argument("project")
+    launch_credential.add_argument("name", choices=["CLOUDFLARE_DNS_TOKEN","PORKBUN_DNS_KEYS","STRIPE_LIVE_TOKEN",
+        "LAUNCH_INFISICAL_CLIENT_ID","LAUNCH_INFISICAL_CLIENT_SECRET"])
     args = parser.parse_args()
     try:
         if args.command == "draft":
@@ -175,6 +186,37 @@ def main():
             vault._write(project.slug, "gateway", "ACCESS_TOKEN", token, replace=True)
             print("Local client capability (not a provider credential); copy to the client environment:")
             print(token)
+        elif args.command == "enroll-launch-value":
+            launch = project.launch
+            variable = next((v for v in launch.variables if v.name == args.name and v.source == "vault"),None) if launch else None
+            if not variable or vault.exists(project.slug,VALUE_ENV,variable.name):
+                raise PolicyError("Only new enrolled production vault values can be added")
+            value = prompt_secret(f"Production value for {variable.name}: ")
+            validate_runtime_value(variable,value,production_launch=True)
+            if not vault._write(project.slug,VALUE_ENV,variable.name,value):
+                raise VaultError("Refusing existing production value")
+            print("Production value securely enrolled.")
+        elif args.command == "enroll-launch-credential":
+            if credential_spec(project).get(args.name) != CREDENTIAL_ENV:
+                raise PolicyError("Production credential not enrolled in policy")
+            if args.name == "PORKBUN_DNS_KEYS":
+                value = json.dumps({"api":prompt_secret("Live Porkbun DNS API key: "),
+                                    "secret":prompt_secret("Live Porkbun DNS secret key: ")},separators=(",",":"))
+            else:
+                value = prompt_secret(f"{args.name}: ")
+            validate_launch_credential(args.name,value)
+            if not vault._write(project.slug,CREDENTIAL_ENV,args.name,value):
+                raise VaultError("Existing launch credential cannot be replaced")
+            print("Production management credential securely enrolled.")
+        elif args.command == "approve-launch":
+            if not project.launch or not sys.stdin.isatty() or not sys.stdout.isatty():
+                raise PolicyError("Local interactive production approval required")
+            def approve_launch(report):
+                print(json.dumps(report,indent=2))
+                print("Authorizes a real production deployment of the exact commit, missing-only live secrets and DNS, and any enrolled live Stripe webhook. Existing site visitors may be affected. Domain purchase requires separate price-specific approval. Provider hosting/build charges may apply.")
+                expected = f"LAUNCH {project.launch.hostname} {project.launch.commit}"
+                return input(f"Type {expected} to approve: ") == expected
+            print(json.dumps(ProductionLaunch(project,vault).approve(approve_launch),indent=2))
         elif args.command == "enroll-registrar":
             if not project.domain or args.provider not in project.domain.registrars:
                 raise PolicyError("Registrar policy not enrolled")
@@ -227,7 +269,7 @@ def main():
                 raise PolicyError("No Supabase Edge Functions secret grant registered")
             if args.provider == "supabase" and not project.supabase_refs:
                 raise PolicyError("No Supabase integration registered")
-            if args.provider == "github" and not (project.github_environments or project.deploy_branch):
+            if args.provider == "github" and not (project.github_environments or project.deploy_branch or project.launch):
                 raise PolicyError("No GitHub integration registered")
             if args.provider == "cloudflare" and not project.cloudflare_workers:
                 raise PolicyError("No Cloudflare integration registered")

@@ -82,10 +82,10 @@ external purchases and account changes are outside this transaction boundary.
 ## Next step toward a public application
 
 The preview and domain can both be ready, but the domain is **not attached**,
-DNS is unchanged, and production secrets/deployment are still blocked.
-Production bootstrap and DNS ownership/attachment require a separately reviewed
-policy and implementation. This intentionally does not declare a website live
-based on a successful build or domain registration alone.
+DNS is unchanged, and production secrets/deployment are not written by the preview tool.
+In v0.9, enroll the separate [production launch policy](production-launch.md) to configure
+production values, deploy, attach DNS and verify public HTTPS. This intentionally
+does not declare a website live based on a successful build or registration alone.
 
 ## API references
 

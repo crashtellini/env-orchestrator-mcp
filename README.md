@@ -9,7 +9,7 @@ policy can connect Supabase credential sources, Vercel, GitHub Actions
 environment secrets, isolated Cloudflare Workers, Cloudflare Pages preview configuration, Supabase Edge secrets, and local Git-ignored dotenv files. It can also initiate and
 verify a Vercel preview build from an explicitly enrolled GitHub branch.
 
-**v0.8.0 · Pre-1.0 · macOS owner setup · Network-free tests**
+**v0.9.0 · Pre-1.0 · macOS owner setup · Network-free tests**
 
 ## What works today
 
@@ -44,7 +44,8 @@ verify a Vercel preview build from an explicitly enrolled GitHub branch.
 | Vercel preview deployment, receipt, health verification | Implemented; existing linked project; mock-tested |
 | Token-authenticated local dashboard | Implemented; local HTTP auth/inventory tests |
 | Names-only onboarding drafts, additive policy updates, Codex config | Implemented |
-| Production bootstrap, rotation, exact drift detection, remote hosting | Out of scope |
+| Owner-approved production launch (Pages/Vercel, DNS, Stripe live webhook, HTTPS) | Implemented; mock-tested, requires linked project and exact commit |
+| Database schema provisioning, credential rotation, exact drift detection, remote orchestration hosting | Out of scope |
 
 ## Architecture
 
@@ -84,8 +85,18 @@ Give agents the choice of Porkbun or Cloudflare with one reusable manifest.
 `quote_domains` compares the enrolled candidates, `register_domain` executes
 the exact short-lived local-owner-approved registration, and `domain_status`
 checks the receipt. `orchestrate_launch_preview` composes a verified preview
-and a separately approved domain purchase. It does not attach the domain or
-publish production. See [Registrar setup and safeguards](docs/domains.md).
+and a separately approved domain purchase. It does not itself attach the domain or publish production. See [Registrar setup and safeguards](docs/domains.md).
+Use the separately approved production workflow below for the public launch.
+
+## One-call production launch
+
+`plan_launch()` inspects the exact reviewed production commit, credentials and
+names-only inventory. After local owner approval, `launch_production()`
+resumes a policy-bound workflow that registers the domain if needed,
+generates/resolves production credentials (including a new live Stripe signing
+secret), builds the application, attaches the hostname, configures DNS and
+verifies public HTTPS. No provider CLI is required. See [production launch
+setup, both registrar routes and limits](docs/production-launch.md).
 
 ## One-call cross-platform environment setup
 
@@ -412,8 +423,11 @@ python -m env_orchestrator.demo
 ## Safety boundaries
 
 * Only owner-enrolled project IDs, team IDs, environment and names can be used.
-* Production writes are forbidden. There are no delete, explicit overwrite,
-  rotation, arbitrary provider request or promotion tools. GitHub and Cloudflare
+* Generic tools cannot write production. The separate immutable-commit launch grant
+  authorizes only missing production configuration, one deployment, exact domain
+  attachment and DNS creation, plus optional narrowly scoped fresh Porkbun default
+  parking/NS changes. There are no general delete, overwrite, rotation, arbitrary
+  provider request or promotion tools. GitHub and Cloudflare
   use upsert-capable endpoints with explicit owner opt-in and missing-only
   intent; external-writer races cannot be ruled out. Existing variables are
   **present, unverified**, not claimed equal.

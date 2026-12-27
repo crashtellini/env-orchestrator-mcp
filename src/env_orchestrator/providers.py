@@ -13,10 +13,14 @@ def reject_live_stripe(value):
         raise ProviderError("Live Stripe credentials are not permitted in non-production")
 
 
-def validate_runtime_value(variable, value):
-    reject_live_stripe(value)
+def validate_runtime_value(variable, value, *, production_launch=False):
+    if production_launch:
+        if value.startswith(("sk_test_", "rk_test_", "pk_test_")):
+            raise ProviderError("Test Stripe credentials are not permitted in production")
+    else:
+        reject_live_stripe(value)
     if (variable.classification == "public" and value.startswith(
-            ("sk_test_", "rk_test_", "whsec_", "sb_secret_", "ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_"))):
+            ("sk_test_", "rk_test_", "sk_live_", "rk_live_", "whsec_", "sb_secret_", "ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_"))):
         raise ProviderError("Recognized private credential cannot be routed as public configuration")
 
 

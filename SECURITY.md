@@ -64,5 +64,22 @@ outcomes are never replayed; provider status reads may verify the result.
 Cloudflare has no atomic price cap on registration; the quoted price ceiling
 can race with the final provider charge. Porkbun's exact-cost request and
 prepaid balance constrain the purchase. Provider-side scopes, account defaults
-and spending limits remain the owner's responsibility. There is no renewal,
-DNS attachment or production publishing tool. See [domain docs](docs/domains.md).
+and spending limits remain the owner's responsibility. There is no renewal tool; registrar and preview tools do not attach DNS or publish production. See [domain docs](docs/domains.md).
+
+
+v0.9 adds a separate production launch grant, pinned to an exact Git SHA,
+hosting target and hostname and approved only in the owner terminal. Generic
+sync/downstream/preview tools remain non-production-only. The isolated live
+vault namespace never copies preview values. Stable resource-scoped claims
+prevent repeat mutations even after ambiguous network failures. Existing
+production values are only accepted by exact owner list and are not compared;
+Pages configuration writes still have an external-writer race. DNS records
+are missing-only except a separately granted verified new Porkbun default
+parking record or delegation from default Porkbun nameservers into the exact
+Cloudflare account, refusing prior custom records and DNSSEC. DNS propagation
+is not transactional. The exact public hostname health probe connects to a
+validated public IP with hostname-verified TLS and never follows redirects.
+Live webhook creation is exact URL/events, captures the signing secret
+atomically, and may receive events ahead of site readiness. No live payments,
+catalog creation, rotation, destructive rollback, arbitrary remote operations,
+or database schema changes are authorized. Mocked tests are not a live audit.

@@ -167,17 +167,23 @@ class Vault:
             return db.execute("SELECT state,receipt FROM operations WHERE scope=? AND operation=?",
                               (scope, operation)).fetchone()
 
+    def operation_project(self, scope, operation):
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT project FROM operations WHERE scope=? AND operation=?",
+                             (scope,operation)).fetchone()
+            return row[0] if row else None
+
     def finish(self, scope, operation, state, receipt=None):
         with closing(self._connect()) as db, db:
             db.execute("UPDATE operations SET state=?,receipt=? WHERE scope=? AND operation=? AND state='claimed'",
                        (state, receipt, scope, operation))
 
-    def complete_downstream(self, project, scope, operation, value, export, *, export_value=None):
+    def complete_downstream(self, project, scope, operation, value, export, *, export_value=None, export_environment="preview"):
         """Commit the encrypted receipt, optional export, and operation atomically."""
         with closing(self._connect()) as db, db:
-            for env, name in [(scope, operation)] + ([("preview", export)] if export else []):
+            for env, name in [(scope, operation)] + ([(export_environment, export)] if export else []):
                 nonce = secrets.token_bytes(12)
-                material = export_value if env == "preview" and export_value is not None else value
+                material = export_value if env == export_environment and export_value is not None else value
                 data = self.cipher.encrypt(nonce, material.encode(), self._aad(project, env, name))
                 cur = db.execute("INSERT INTO secrets VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT DO NOTHING",
                                  (project, env, name, nonce, data))

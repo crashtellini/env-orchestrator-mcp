@@ -17,8 +17,9 @@ from .local_env import LocalEnv
 from .reconcile import effective_variables, select_variables, blocked_variables
 from .pilot import local_readiness
 from .registrar import DomainWorkflow
+from .launch import ProductionLaunch
 
-def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None, webhook_factory=None, registrar_transport=None) -> FastMCP:
+def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None, webhook_factory=None, registrar_transport=None, launch_transports=None, launch_health_probe=None) -> FastMCP:
     options = {}
     if http_port is not None:
         options = {"stateless_http": True, "json_response": True, "streamable_http_path": "/",
@@ -27,10 +28,11 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
                        enable_dns_rebinding_protection=True,
                        allowed_hosts=[f"127.0.0.1:{http_port}"], allowed_origins=[])}
     domains = DomainWorkflow(project, vault, registrar_transport)
+    production = ProductionLaunch(project, vault, transports=launch_transports, health_probe=launch_health_probe)
     downstream = Gateway(project, vault, downstream_factory, webhook_factory)
     mcp = FastMCP("env-orchestrator", **options, instructions=(
         "Use project_status, discover_environment, plan_requested_variables and ensure_environment to resolve and distribute variables across enrolled platforms. For opted-in new projects use plan_provision then provision_project. sync_environment can create missing "
-        "pre-authorized non-production variables; it never exposes values or changes production. "
+        "pre-authorized non-production variables; it never exposes values or changes production. The separate launch_production workflow can execute an exact locally owner-approved production policy and commit; call plan_launch first. "
         "Existing values are not compared or intentionally overwritten. GitHub/Cloudflare require opt-in to non-atomic creates; use orchestrate_preview for pre-enrolled deployments. Use quote_domains, register_domain and domain_status for exact owner-enrolled domains. Never attempt another registration after an uncertain result; local owner approval is required."))
     def provider(target, environment, destination):
         if destination == "local":
@@ -182,6 +184,16 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             return {"state": "blocked_or_unavailable"}
 
     @mcp.tool()
+    def plan_launch() -> dict:
+        """Read-only production launch preflight: exact Git commit, credentials, existing variable names and build prerequisites."""
+        return production.plan()
+
+    @mcp.tool()
+    def launch_production() -> dict:
+        """Resume the exact locally owner-approved production launch: domain, production-only values, deployment, DNS, TLS health. No arbitrary arguments or secret outputs."""
+        return production.run()
+
+    @mcp.tool()
     def quote_domains() -> dict:
         """Compare available registration and renewal prices for enrolled candidates at both registrars; no purchases."""
         return domain_call(domains.quotes)
@@ -220,6 +232,7 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
         return {"project": project.slug, "repository": project.repository, "auto_create": sorted(project.auto_create),
             "provisioning": provisioning_status(project, vault),
             "domain_registration": domains.enrollment(),
+            "production_launch": production.enrollment(),
             "discovery_enrolled": bool(project.repository_root),
             "provider_enrolled": vault.exists(project.slug, "provider", "VERCEL_TOKEN"),
             "supabase_enrolled": vault.exists(project.slug, "provider", "SUPABASE_TOKEN"),
