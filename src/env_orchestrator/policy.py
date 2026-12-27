@@ -1,5 +1,5 @@
 """Owner-enrolled project policy. No secrets in manifests."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 from pathlib import Path
@@ -60,6 +60,7 @@ class Project:
     health_path: str | None = None
     pages_account: str | None = None
     pages_project: str | None = None
+    downstreams: tuple = ()
 
     def for_environment(self, environment: str, destination: str | None = None) -> tuple[Variable, ...]:
         valid_env(environment)
@@ -125,6 +126,8 @@ class Project:
         if self.deploy_branch:
             result["deployment"] = {"branch": self.deploy_branch, "allow_preview": True,
                                     **({"health_path": self.health_path} if self.health_path else {})}
+        if self.downstreams:
+            result["downstream_mcp"] = {s.provider: s.manifest() for s in self.downstreams}
         return result
 
 def _only(obj: dict, keys: set[str]) -> None:
@@ -150,7 +153,7 @@ def _scopes(raw, regex):
     return tuple(sorted(raw.items()))
 
 def parse_manifest(obj: dict) -> Project:
-    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "deployment", "auto_create", "variables"})
+    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "deployment", "auto_create", "variables", "downstream_mcp"})
     try:
         slug, repository, target = obj["slug"], obj["repository"], obj.get("vercel", {})
         if not PROJECT.fullmatch(slug) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository) or repository.split("/")[1] in {".", ".."}:
@@ -260,9 +263,11 @@ def parse_manifest(obj: dict) -> Project:
             if "cloudflare_pages" in destinations and (not pages_project or envs != {"preview"}):
                 raise PolicyError("Pages destination is limited to the enrolled preview configuration")
             variables.append(Variable(name, envs, source, classification, tuple(sorted(key_ids.items())), destinations))
-        if not (pid or provision_name or gh_envs or cf_workers or pages_project):
+        if not (pid or provision_name or gh_envs or cf_workers or pages_project or obj.get("downstream_mcp")):
             raise PolicyError("At least one destination must be enrolled")
-        return Project(slug, repository, pid, tid, auto, tuple(variables), tuple(sorted(refs.items())), provision_name, root, gh_envs, cf_account, cf_workers, deploy_branch, health_path, pages_account, pages_project)
+        project = Project(slug, repository, pid, tid, auto, tuple(variables), tuple(sorted(refs.items())), provision_name, root, gh_envs, cf_account, cf_workers, deploy_branch, health_path, pages_account, pages_project)
+        from .downstream import parse_downstreams
+        return replace(project, downstreams=parse_downstreams(obj.get("downstream_mcp", {}), project))
     except (KeyError, TypeError):
         raise PolicyError("Invalid project manifest") from None
 

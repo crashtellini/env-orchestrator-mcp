@@ -1,0 +1,23 @@
+{
+  "slug": "example-store",
+  "repository": "example/example-store",
+  "vercel": {"project_id": "prj_EXAMPLE", "team_id": "team_EXAMPLE"},
+  "auto_create": ["preview"],
+  "variables": [
+    {"name": "STRIPE_PRICE_ID", "environments": ["preview"], "source": "vault", "classification": "public"}
+  ],
+  "downstream_mcp": {
+    "stripe": {
+      "environment": "preview",
+      "allow_sandbox_writes": true,
+      "actions": [
+        {"name": "make-product", "operation": "create_product", "parameters": {"name": "Example Product"}},
+        {"name": "make-price", "operation": "create_price", "parameters": {"product_from": "make-product", "currency": "usd", "unit_amount": 2500}, "export": "STRIPE_PRICE_ID"}
+      ]
+    },
+    "github": {
+      "environment": "preview",
+      "actions": [{"name": "check-branches", "operation": "list_branches", "parameters": {}}]
+    }
+  }
+}

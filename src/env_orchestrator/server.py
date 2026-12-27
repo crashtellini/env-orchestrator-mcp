@@ -1,5 +1,7 @@
 """MCP surface bound to one owner-approved project at startup."""
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from .downstream import Gateway
 from .engine import plan, sync
 from .policy import Project, PolicyError, DESTINATIONS, valid_env
 from .vault import Vault, VaultError
@@ -10,8 +12,16 @@ from .discovery import discover
 from .destinations import GitHubSecrets, CloudflareWorkers, CloudflarePages
 from .deploy import PreviewDeployment
 
-def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None) -> FastMCP:
-    mcp = FastMCP("env-orchestrator", instructions=(
+def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None) -> FastMCP:
+    options = {}
+    if http_port is not None:
+        options = {"stateless_http": True, "json_response": True, "streamable_http_path": "/",
+                   "max_request_body_size": 65536,
+                   "transport_security": TransportSecuritySettings(
+                       enable_dns_rebinding_protection=True,
+                       allowed_hosts=[f"127.0.0.1:{http_port}"], allowed_origins=[])}
+    downstream = Gateway(project, vault, downstream_factory)
+    mcp = FastMCP("env-orchestrator", **options, instructions=(
         "Use project_status, discover_environment, and plan_environment. For opted-in new projects use plan_provision then provision_project. sync_environment can create missing "
         "pre-authorized non-production variables; it never exposes values or changes production. "
         "Existing values are not compared or intentionally overwritten. GitHub/Cloudflare require opt-in to non-atomic creates; use orchestrate_preview for pre-enrolled deployments."))
@@ -176,4 +186,27 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
                 result.get("status") != "present_unverified" for result in reconciliation["destinations"].values()):
             return {"state": "environment_not_ready", "reconciliation": reconciliation}
         return {"reconciliation": reconciliation, "deployment": deploy_preview()}
+    @mcp.tool()
+    def downstream_status() -> dict:
+        """Show enrolled providers and fixed workflow actions; never return credentials or receipts."""
+        return downstream.status()
+    @mcp.tool()
+    async def discover_downstream(provider: str) -> dict:
+        """Connect to an enrolled official MCP endpoint and check recognized tool availability."""
+        return await downstream.discover(provider)
+    @mcp.tool()
+    async def run_downstream_action(provider: str, action: str) -> dict:
+        """Run exactly one owner-approved action; no arbitrary tool arguments or provider URL."""
+        return await downstream.run(provider, action)
+    @mcp.tool()
+    async def run_downstream_workflow(provider: str, sync_preview: bool = False) -> dict:
+        """Execute predefined actions in order, then optionally reconcile approved preview variables."""
+        result = await downstream.workflow(provider)
+        if result["state"] == "complete" and sync_preview:
+            reconciled = all_destinations(sync, "preview")
+            result["reconciliation"] = reconciled
+            if "destinations" not in reconciled or any(
+                    entry.get("status") != "present_unverified" for entry in reconciled["destinations"].values()):
+                result["state"] = "environment_not_ready"
+        return result
     return mcp

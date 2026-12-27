@@ -18,3 +18,14 @@ with competing writers. Cloudflare secret writes may release a Worker version.
 The dashboard is read-only loopback with a process-local access token; never
 expose it using a tunnel or reverse proxy. A provider-reported build READY does
 not establish application correctness. First Vercel deployments are blocked.
+
+The FastAPI MCP gateway is local-only, authenticates each project independently
+and rejects browser-originated, forwarded, wrong-host and noncanonical requests.
+Do not expose it on the network. Downstream MCP endpoints and callable
+operations are fixed by code and owner policy, not model-provided URLs or tool
+names. Provider responses are untrusted; only typed verified write receipts
+are retained in encrypted storage. Stripe test-mode credentials are required,
+and ambiguous mutation outcomes block automatic replay. The owner must ensure
+provider-side project/account and sandbox key scope. The same-user local shell
+remains outside the trust boundary. Downstream OAuth acquisition and refresh
+are not implemented; no live accounts have been used for tests.

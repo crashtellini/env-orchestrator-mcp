@@ -9,13 +9,16 @@ policy can connect Supabase credential sources, Vercel, GitHub Actions
 environment secrets, isolated Cloudflare Workers and Cloudflare Pages preview configuration. It can also initiate and
 verify a Vercel preview build from an explicitly enrolled GitHub branch.
 
-**v0.4.1 · Pre-1.0 · macOS owner setup · Network-free tests**
+**v0.5.0 · Pre-1.0 · macOS owner setup · Network-free tests**
 
 ## What works today
 
 | Capability | Status |
 | --- | --- |
 | Project-scoped MCP server (stdio) | Implemented |
+| Multi-project FastAPI MCP gateway (loopback Streamable HTTP) | Implemented; authenticated protocol tests |
+| Downstream hosted MCP connectivity | Stripe, GitHub, Supabase, Vercel, Cloudflare; fixed profiles |
+| Stripe sandbox product → price → preview variable | Implemented; mock-tested, not live-verified |
 | Owner-enrolled project and environment allowlists | Implemented |
 | AES-256-GCM encrypted SQLite vault, macOS Keychain master key | Implemented |
 | Dry-run metadata inventory and missing-only reconciliation | Implemented |
@@ -38,7 +41,10 @@ verify a Vercel preview build from an explicitly enrolled GitHub branch.
 
 ```mermaid
 flowchart TD
-    A[AI coding agent] -->|MCP stdio| B[Project-scoped orchestrator]
+    A[AI coding agent] -->|MCP stdio or local HTTP| B[Project-scoped orchestrator]
+    B --> Q[Policy-bound downstream MCP client]
+    Q --> R[Official hosted provider MCP servers]
+    Q --> E
     B --> C[Owner-enrolled policy]
     B --> D[Reconciliation engine]
     B --> J[Names-only repository discovery]
@@ -60,6 +66,20 @@ flowchart TD
 
 No provider CLI is required. Discovery uses local Git metadata only. One-time owner enrollment is deliberate; all normal
 planning and synchronization happen through the MCP server.
+
+## Local shared MCP gateway
+
+Run one local FastAPI server for all registered projects. Each authenticated
+project endpoint provides existing orchestration tools plus named downstream
+MCP workflows. The first write-capable workflow uses Stripe test-mode product
+and price creation, stores receipts in the vault and optionally reconciles
+the exported price ID across preview destinations. Other profiles provide
+limited discovery/read operations until more safe workflow adapters are added.
+
+See [local gateway setup and provider matrix](docs/local-gateway.md) and
+[example policy](examples/downstream-stripe.json). Provider-side credentials
+are enrolled once by the owner; the gateway itself does not run or schedule
+agents, and must remain running on the same machine as the MCP client.
 
 ## Quick start (macOS)
 

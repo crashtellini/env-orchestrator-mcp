@@ -140,6 +140,23 @@ class Vault:
             db.execute("UPDATE operations SET state=?,receipt=? WHERE scope=? AND operation=? AND state='claimed'",
                        (state, receipt, scope, operation))
 
+    def complete_downstream(self, project, scope, operation, value, export):
+        """Commit the encrypted receipt, optional export, and operation atomically."""
+        with closing(self._connect()) as db, db:
+            for env, name in [(scope, operation)] + ([("preview", export)] if export else []):
+                nonce = secrets.token_bytes(12)
+                data = self.cipher.encrypt(nonce, value.encode(), self._aad(project, env, name))
+                cur = db.execute("INSERT INTO secrets VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT DO NOTHING",
+                                 (project, env, name, nonce, data))
+                if not cur.rowcount:
+                    raise VaultError("Refusing existing value")
+                db.execute("INSERT INTO audit(project,environment,name,action) VALUES (?,?,?,?)",
+                           (project, env, name, "downstream_receipt"))
+            cur = db.execute("UPDATE operations SET state='complete' WHERE scope=? AND operation=? AND project=? AND state='claimed'",
+                             (scope, operation, project))
+            if not cur.rowcount:
+                raise VaultError("Missing operation claim")
+
     def recent_operations(self, project, limit=30):
         with closing(self._connect()) as db:
             return db.execute("SELECT scope,operation,state,receipt,timestamp FROM operations WHERE project=? ORDER BY rowid DESC LIMIT ?",

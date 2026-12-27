@@ -56,6 +56,12 @@ def additive_amend(old, new):
         if (nv is None or (nv.source, nv.classification, nv.environments, nv.source_key_ids) !=
                 (v.source, v.classification, v.environments, v.source_key_ids) or not v.destinations <= nv.destinations):
             raise PolicyError("Existing variable coordinates or source cannot change")
+    for spec in old.downstreams:
+        candidate = next((s for s in new.downstreams if s.provider == spec.provider), None)
+        if (candidate is None or candidate.environment != spec.environment
+                or (spec.sandbox_writes and not candidate.sandbox_writes)
+                or candidate.actions[:len(spec.actions)] != spec.actions):
+            raise PolicyError("Downstream workflow changes must be additive")
     return new
 
 

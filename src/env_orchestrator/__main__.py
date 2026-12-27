@@ -5,11 +5,14 @@ import json
 import os
 from pathlib import Path
 import sys
+import secrets
 from .policy import load_manifest, PROJECT, valid_env, PolicyError
 from .vault import Vault, VaultError, private_dir, check_private_file, mac_keychain_key
 from .server import build_server
 from .onboarding import draft, write_amendment, codex_config
 from .dashboard import run_dashboard
+from .local_gateway import serve as serve_gateway, config as gateway_config
+from .downstream import validate_token, PROFILES
 
 def prompt_secret(label: str) -> str:
     if not sys.stdin.isatty():
@@ -31,15 +34,21 @@ def main():
     d.add_argument("--pages-project")
     dash = sub.add_parser("dashboard")
     dash.add_argument("--port", type=int, default=8765)
+    http = sub.add_parser("serve-http")
+    http.add_argument("--port", type=int, default=8766)
     amendment = sub.add_parser("amend")
     amendment.add_argument("manifest", type=Path)
     enroll = sub.add_parser("register")
     enroll.add_argument("manifest", type=Path)
-    for cmd in ("enroll-token", "enroll-value", "serve", "mcp-config"):
+    for cmd in ("enroll-token", "enroll-value", "serve", "mcp-config", "enroll-mcp-token", "gateway-token", "gateway-config"):
         p = sub.add_parser(cmd)
         p.add_argument("project")
         if cmd == "enroll-token":
             p.add_argument("--provider", choices=["vercel", "supabase", "github", "cloudflare", "cloudflare_pages"], default="vercel")
+        if cmd == "enroll-mcp-token":
+            p.add_argument("--provider", choices=sorted(PROFILES), required=True)
+        if cmd == "gateway-config":
+            p.add_argument("--port", type=int, default=8766)
         if cmd == "enroll-value":
             p.add_argument("environment")
             p.add_argument("name")
@@ -54,6 +63,9 @@ def main():
         if args.command == "init":
             Vault(state, mac_keychain_key(state, initialize=True), initialize=True)
             print("Local encrypted vault initialized.")
+            return
+        if args.command == "serve-http":
+            serve_gateway(registry, Vault(state, mac_keychain_key(state)), args.port)
             return
         if args.command == "dashboard":
             run_dashboard(Vault(state, mac_keychain_key(state)), args.port)
@@ -85,8 +97,27 @@ def main():
         if args.command == "mcp-config":
             print(codex_config(project, state))
             return
+        if args.command == "gateway-config":
+            print(gateway_config(project, args.port))
+            return
         vault = Vault(state, mac_keychain_key(state))
-        if args.command == "enroll-token":
+        if args.command == "gateway-token":
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                raise VaultError("Local interactive terminal required")
+            if input(f"Issue/replace local client capability for {project.slug}? Type slug: ") != project.slug:
+                raise PolicyError("Owner confirmation required")
+            token = secrets.token_urlsafe(32)
+            vault._write(project.slug, "gateway", "ACCESS_TOKEN", token, replace=True)
+            print("Local client capability (not a provider credential); copy to the client environment:")
+            print(token)
+        elif args.command == "enroll-mcp-token":
+            if not any(s.provider == args.provider for s in project.downstreams):
+                raise PolicyError("Downstream provider not enrolled")
+            token = prompt_secret(f"{args.provider} MCP credential: ")
+            validate_token(args.provider, token)
+            vault._write(project.slug, "downstream", args.provider, token, replace=True)
+            print("Downstream MCP credential stored.")
+        elif args.command == "enroll-token":
             if args.provider == "vercel" and not (project.project_id or project.provision_name):
                 raise PolicyError("No Vercel integration registered")
             if args.provider == "supabase" and not project.supabase_refs:
