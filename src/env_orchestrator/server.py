@@ -216,7 +216,7 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             rule = project.generated_rule
             result["auto_generated_candidates"] = [n for n in result["undeclared"] if rule and rule.matches(n)]
             return result
-        except (PolicyError, OSError):
+        except (PolicyError, VaultError, OSError):
             return {"status": "blocked_or_unavailable", "message": "Check repository enrollment and checkout."}
     @mcp.tool()
     def plan_provision() -> dict:
@@ -229,30 +229,34 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
     @mcp.tool()
     def project_status() -> dict:
         """Show the bound project, allowlisted environments and credential availability."""
-        return {"project": project.slug, "repository": project.repository, "auto_create": sorted(project.auto_create),
-            "provisioning": provisioning_status(project, vault),
-            "domain_registration": domains.enrollment(),
-            "production_launch": production.enrollment(),
-            "discovery_enrolled": bool(project.repository_root),
-            "provider_enrolled": vault.exists(project.slug, "provider", "VERCEL_TOKEN"),
-            "supabase_enrolled": vault.exists(project.slug, "provider", "SUPABASE_TOKEN"),
-            "supabase_environments": sorted(dict(project.supabase_refs)),
-            "supabase_edge_enrolled": project.supabase_edge_write and vault.exists(project.slug, "provider", "SUPABASE_EDGE_TOKEN"),
-            "github_environments": dict(project.github_environments),
-            "github_enrolled": vault.exists(project.slug, "provider", "GITHUB_TOKEN"),
-            "cloudflare_workers": dict(project.cloudflare_workers),
-            "cloudflare_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_TOKEN"),
-            "deployment_branch": project.deploy_branch,
-            "deployment_provider": ("cloudflare_pages" if project.pages_deploy else "vercel") if project.deploy_branch else None,
-            "cloudflare_pages_project": project.pages_project,
-            "cloudflare_pages_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"),
-            "infisical_enrolled": bool(project.infisical_project) and all(
-                vault.exists(project.slug, "provider", key)
-                for key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET")),
-            "local_files": dict(project.local_files),
-            "auto_generated": project.generated_rule.manifest() if project.generated_rule else None,
-            "variables": [{"name": v.name, "source": v.source, "environments": sorted(v.environments),
-                           "classification": v.classification, "destinations": sorted(v.destinations)} for v in effective_variables(project, vault).variables]}
+        try:
+            effective = effective_variables(project, vault)
+            return {"project": project.slug, "repository": project.repository, "auto_create": sorted(project.auto_create),
+                "provisioning": provisioning_status(project, vault),
+                "domain_registration": domains.enrollment(),
+                "production_launch": production.enrollment(),
+                "discovery_enrolled": bool(project.repository_root),
+                "provider_enrolled": vault.exists(project.slug, "provider", "VERCEL_TOKEN"),
+                "supabase_enrolled": vault.exists(project.slug, "provider", "SUPABASE_TOKEN"),
+                "supabase_environments": sorted(dict(project.supabase_refs)),
+                "supabase_edge_enrolled": project.supabase_edge_write and vault.exists(project.slug, "provider", "SUPABASE_EDGE_TOKEN"),
+                "github_environments": dict(project.github_environments),
+                "github_enrolled": vault.exists(project.slug, "provider", "GITHUB_TOKEN"),
+                "cloudflare_workers": dict(project.cloudflare_workers),
+                "cloudflare_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_TOKEN"),
+                "deployment_branch": project.deploy_branch,
+                "deployment_provider": ("cloudflare_pages" if project.pages_deploy else "vercel") if project.deploy_branch else None,
+                "cloudflare_pages_project": project.pages_project,
+                "cloudflare_pages_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"),
+                "infisical_enrolled": bool(project.infisical_project) and all(
+                    vault.exists(project.slug, "provider", key)
+                    for key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET")),
+                "local_files": dict(project.local_files),
+                "auto_generated": project.generated_rule.manifest() if project.generated_rule else None,
+                "variables": [{"name": v.name, "source": v.source, "environments": sorted(v.environments),
+                               "classification": v.classification, "destinations": sorted(v.destinations)} for v in effective.variables]}
+        except (PolicyError, VaultError):
+            return {"status": "blocked_or_unavailable"}
     @mcp.tool()
     def environment_readiness(environment: str) -> dict:
         """Inspect local enrollment prerequisites and live destination metadata, without writes or secret values."""
@@ -357,8 +361,9 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
         if preflight.get("state") not in {"ready_to_deploy", "awaiting_git_preview"}:
             return {"deployment": preflight}
         reconciliation = await ensure_environment("preview")
-        if not reconciliation.get("destinations") or any(
-                result.get("status") != "present_unverified" for result in reconciliation["destinations"].values()):
+        if reconciliation.get("status") != "nothing_enrolled" and (
+                not reconciliation.get("destinations") or any(
+                result.get("status") != "present_unverified" for result in reconciliation["destinations"].values())):
             return {"state": "environment_not_ready", "reconciliation": reconciliation}
         return {"reconciliation": reconciliation, "deployment": deploy_preview()}
     @mcp.tool()

@@ -43,6 +43,7 @@ class StripeWebhook:
     def _url(self, path):
         p = self.project
         if (not p.pages_deploy or not p.deploy_branch or not p.pages_project
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", p.pages_project)
                 or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", p.deploy_branch)
                 or not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+){0,8}", path)):
             raise ProviderError("Webhook requires a fixed Pages preview branch and path")

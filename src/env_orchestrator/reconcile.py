@@ -1,6 +1,6 @@
 """Cross-platform preflight and bounded generated variable declarations."""
 from dataclasses import replace
-from .policy import PolicyError, NAME
+from .policy import PolicyError, NAME, valid_env
 
 
 def effective_variables(project, vault):
@@ -17,7 +17,10 @@ def effective_variables(project, vault):
 
 def select_variables(project, vault, environment, names=None, *, declare=False):
     """Validate whole request before declaring any new names; never accept values."""
-    project.assert_write(environment)
+    if declare:
+        project.assert_write(environment)
+    else:
+        valid_env(environment)
     current = effective_variables(project, vault)
     if names is None:
         return current

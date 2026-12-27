@@ -1,6 +1,6 @@
 """Idempotent create-only reconciliation, never returning a secret value."""
 from .policy import Project, valid_env, SUPABASE_SOURCES
-from .vault import Vault
+from .vault import Vault, VaultError
 from .providers import Destination, Source, ProviderError, validate_runtime_value
 from .local_env import LocalEnv
 from .supabase import Supabase
@@ -85,7 +85,7 @@ def sync(project: Project, vault: Vault, provider: Destination, environment: str
                 validate_runtime_value(var, value)
                 vault._write(project.slug, environment, name, value)
                 vault.audit(project.slug, environment, name, "source_resolved")
-            except ProviderError:
+            except (ProviderError, VaultError):
                 blocked.append({"name": name, "reason": "source_unavailable_or_ambiguous"})
                 vault.audit(project.slug, environment, name, "source_blocked")
                 continue
@@ -95,6 +95,11 @@ def sync(project: Project, vault: Vault, provider: Destination, environment: str
         try:
             value = vault._read(project.slug, environment, name)
             validate_runtime_value(var, value)
+        except (ProviderError, VaultError):
+            blocked.append({"name": name, "reason": "invalid_runtime_value"})
+            vault.audit(project.slug, environment, name, "value_blocked")
+            continue
+        try:
             provider.create(var, environment, value)
         except ProviderError:
             vault.audit(project.slug, environment, name, "create_outcome_uncertain")

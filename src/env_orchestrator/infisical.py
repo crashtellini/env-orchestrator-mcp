@@ -1,7 +1,7 @@
 """Read one exact Infisical US Cloud secret using machine identity Universal Auth."""
 import httpx
 
-from .providers import ProviderError, validate_runtime_value
+from .providers import ProviderError, validate_runtime_value, validate_bearer_token
 
 BASE_URL = "https://us.infisical.com"
 
@@ -50,8 +50,10 @@ class Infisical:
         login = self._json("POST", "/api/v1/auth/universal-auth/login",
                            json={"clientId": self.client_id, "clientSecret": self.client_secret})
         token = login.get("accessToken")
-        if not isinstance(token, str) or not token or len(token) > 16384 or not token.isascii() or any(c.isspace() for c in token):
-            raise ProviderError("Invalid Infisical access token")
+        try:
+            validate_bearer_token(token)
+        except ProviderError:
+            raise ProviderError("Invalid Infisical access token") from None
         data = self._json("GET", f"/api/v4/secrets/{variable.name}",
                           headers={"Authorization": "Bearer " + token},
                           params={"projectId": project_id,

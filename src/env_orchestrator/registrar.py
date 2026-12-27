@@ -76,6 +76,8 @@ def validate_credentials(policy, registrar, value):
     if registrar == "porkbun":
         try:
             keys = json.loads(value)
+            if not isinstance(keys, dict) or set(keys) != {"api", "secret"}:
+                raise ValueError
             api, secret = keys["api"], keys["secret"]
             prefixes = ("pk1_sb_", "sk1_sb_") if policy.mode == "sandbox" else ("pk1_", "sk1_")
             if not all(isinstance(k, str) and k.startswith(prefix) and
@@ -304,10 +306,11 @@ class DomainWorkflow:
                 return self.public(existing)
             try:
                 approval = json.loads(self.vault._read(p.slug, "domain_approval", "APPROVED_QUOTE"))
-            except VaultError:
-                return {"state": "owner_approval_required"}
-            if (approval["expires"] <= self.clock() or approval["fingerprint"] != adapter.fingerprint
-                    or approval["quote"]["domain"] != domain or approval["quote"]["registrar"] != registrar):
+                if (not isinstance(approval, dict) or approval["expires"] <= self.clock()
+                        or approval["fingerprint"] != adapter.fingerprint
+                        or approval["quote"]["domain"] != domain or approval["quote"]["registrar"] != registrar):
+                    return {"state": "owner_approval_required"}
+            except (VaultError, ValueError, KeyError, TypeError):
                 return {"state": "owner_approval_required"}
             quote = adapter.quote(domain)
             if quote != approval["quote"] or quote["state"] != "eligible":

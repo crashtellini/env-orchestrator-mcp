@@ -6,7 +6,7 @@ overwrite, and require owner opt-in to the residual external-writer race.
 import base64
 import httpx
 from .policy import NAME, Project, PolicyError
-from .providers import ObservedVariable, ProviderError, validate_runtime_value
+from .providers import ObservedVariable, ProviderError, validate_runtime_value, validate_bearer_token
 
 
 def sealed_box(public_key, value):
@@ -16,7 +16,7 @@ def sealed_box(public_key, value):
         key = base64.b64decode(public_key, validate=True)
         encrypted = SealedBox(PublicKey(key)).encrypt(value.encode("utf-8"))
         return base64.b64encode(encrypted).decode("ascii")
-    except (ImportError, ValueError, TypeError, RuntimeError):
+    except Exception:
         raise ProviderError("Unable to seal GitHub secret") from None
 
 
@@ -24,6 +24,7 @@ class ScopedDestination:
     destination = ""
 
     def __init__(self, project, vault, environment, token, *, base_url, transport=None, headers=None):
+        validate_bearer_token(token)
         self.project, self.vault, self.environment = project, vault, environment
         self.scope_name = project.scope(self.destination, environment)
         self.client = httpx.Client(base_url=base_url, timeout=20, trust_env=False,
@@ -68,10 +69,10 @@ class ScopedDestination:
             if any(r.name == variable.name for r in self.list()):
                 raise ProviderError("Existing binding detected after claim")
             self.write(variable, value)
-        except ProviderError:
-            self.vault.finish(self.ledger_scope, op, "uncertain")
+        except BaseException:
+            self.vault.finish(self.ledger_scope, op, "uncertain", project=self.project.slug)
             raise
-        self.vault.finish(self.ledger_scope, op, "created")
+        self.vault.finish(self.ledger_scope, op, "created", project=self.project.slug)
 
 
 class GitHubSecrets(ScopedDestination):

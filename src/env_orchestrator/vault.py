@@ -23,25 +23,30 @@ def private_dir(path: Path) -> Path:
 
 def check_private_file(path: Path) -> None:
     st = path.lstat()
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
         raise VaultError("State file must be owner-only and not a symlink")
 
 def mac_keychain_key(state: Path, initialize: bool = False) -> bytes:
     """Fail closed off macOS or if the OS keychain is unavailable."""
     if sys.platform != "darwin":
         raise VaultError("Production key enrollment currently requires macOS Keychain")
-    from keyring.backends.macOS import Keyring
-    ring = Keyring()
-    service = "env-orchestrator-mcp.master-key"
-    account = str(state.resolve())
-    encoded = ring.get_password(service, account)
-    if encoded is None:
-        if not initialize or (state / "vault.sqlite3").exists():
-            raise VaultError("Master key missing; refusing to create or replace it")
-        key = AESGCM.generate_key(bit_length=256)
-        ring.set_password(service, account, base64.b64encode(key).decode("ascii"))
-        return key
-    key = base64.b64decode(encoded, validate=True)
+    try:
+        from keyring.backends.macOS import Keyring
+        ring = Keyring()
+        service = "env-orchestrator-mcp.master-key"
+        account = str(state.resolve())
+        encoded = ring.get_password(service, account)
+        if encoded is None:
+            if not initialize or (state / "vault.sqlite3").exists():
+                raise VaultError("Master key missing; refusing to create or replace it")
+            key = AESGCM.generate_key(bit_length=256)
+            ring.set_password(service, account, base64.b64encode(key).decode("ascii"))
+            return key
+        key = base64.b64decode(encoded, validate=True)
+    except VaultError:
+        raise
+    except Exception:
+        raise VaultError("OS Keychain unavailable or master key invalid") from None
     if len(key) != 32:
         raise VaultError("Invalid master key")
     return key
@@ -72,7 +77,8 @@ class Vault:
             );
             CREATE TABLE IF NOT EXISTS provisions (
                 project TEXT PRIMARY KEY, team TEXT NOT NULL, name TEXT NOT NULL,
-                state TEXT NOT NULL, provider_id TEXT
+                state TEXT NOT NULL, provider_id TEXT,
+                UNIQUE(team, name)
             );
             CREATE TABLE IF NOT EXISTS operations (
                 scope TEXT NOT NULL, operation TEXT NOT NULL, project TEXT NOT NULL,
@@ -93,16 +99,25 @@ class Vault:
             );
             """)
     def _connect(self):
-        return sqlite3.connect(self.path, timeout=10)
+        try:
+            return sqlite3.connect(self.path, timeout=10)
+        except sqlite3.Error:
+            raise VaultError("Vault database unavailable") from None
     @staticmethod
     def _aad(project, environment, name):
         return json.dumps(["env-orchestrator-v1", project, environment, name], separators=(",", ":")).encode()
     def exists(self, project, environment, name) -> bool:
-        with closing(self._connect()) as db:
-            return db.execute("SELECT 1 FROM secrets WHERE project=? AND environment=? AND name=?", (project,environment,name)).fetchone() is not None
+        try:
+            with closing(self._connect()) as db:
+                return db.execute("SELECT 1 FROM secrets WHERE project=? AND environment=? AND name=?", (project,environment,name)).fetchone() is not None
+        except sqlite3.Error:
+            raise VaultError("Vault database unavailable") from None
     def _read(self, project, environment, name) -> str:
-        with closing(self._connect()) as db:
-            row = db.execute("SELECT nonce,ciphertext FROM secrets WHERE project=? AND environment=? AND name=?", (project,environment,name)).fetchone()
+        try:
+            with closing(self._connect()) as db:
+                row = db.execute("SELECT nonce,ciphertext FROM secrets WHERE project=? AND environment=? AND name=?", (project,environment,name)).fetchone()
+        except sqlite3.Error:
+            raise VaultError("Vault database unavailable") from None
         if row is None:
             raise VaultError("Credential not enrolled")
         try:
@@ -114,18 +129,21 @@ class Vault:
             raise VaultError("Empty credentials are not allowed")
         nonce = secrets.token_bytes(12)
         data = self.cipher.encrypt(nonce, value.encode(), self._aad(project,environment,name))
-        with closing(self._connect()) as db, db:
-            sql = """INSERT INTO secrets VALUES (?, ?, ?, ?, ?, 1)
-                     ON CONFLICT(project,environment,name) DO NOTHING"""
-            if replace:
+        try:
+            with closing(self._connect()) as db, db:
                 sql = """INSERT INTO secrets VALUES (?, ?, ?, ?, ?, 1)
-                         ON CONFLICT(project,environment,name) DO UPDATE SET
-                         nonce=excluded.nonce,ciphertext=excluded.ciphertext,version=secrets.version+1"""
-            cursor = db.execute(sql, (project, environment, name, nonce, data))
-            if cursor.rowcount:
-                db.execute("INSERT INTO audit(project,environment,name,action) VALUES (?,?,?,?)",
-                           (project,environment,name,"vault_enrolled"))
-            return bool(cursor.rowcount)
+                         ON CONFLICT(project,environment,name) DO NOTHING"""
+                if replace:
+                    sql = """INSERT INTO secrets VALUES (?, ?, ?, ?, ?, 1)
+                             ON CONFLICT(project,environment,name) DO UPDATE SET
+                             nonce=excluded.nonce,ciphertext=excluded.ciphertext,version=secrets.version+1"""
+                cursor = db.execute(sql, (project, environment, name, nonce, data))
+                if cursor.rowcount:
+                    db.execute("INSERT INTO audit(project,environment,name,action) VALUES (?,?,?,?)",
+                               (project,environment,name,"vault_enrolled"))
+                return bool(cursor.rowcount)
+        except sqlite3.Error:
+            raise VaultError("Vault database unavailable") from None
     def generate_once(self, project, environment, name) -> None:
         self._write(project, environment, name, secrets.token_urlsafe(32))
     def generated_names(self, project):
@@ -173,28 +191,43 @@ class Vault:
                              (scope,operation)).fetchone()
             return row[0] if row else None
 
-    def finish(self, scope, operation, state, receipt=None):
-        with closing(self._connect()) as db, db:
-            db.execute("UPDATE operations SET state=?,receipt=? WHERE scope=? AND operation=? AND state='claimed'",
-                       (state, receipt, scope, operation))
+    def finish(self, scope, operation, state, receipt=None, *, project=None):
+        try:
+            with closing(self._connect()) as db, db:
+                if project is not None:
+                    db.execute("UPDATE operations SET state=?,receipt=? WHERE scope=? AND operation=? AND project=? AND state='claimed'",
+                               (state, receipt, scope, operation, project))
+                else:
+                    db.execute("UPDATE operations SET state=?,receipt=? WHERE scope=? AND operation=? AND state='claimed'",
+                               (state, receipt, scope, operation))
+        except sqlite3.Error:
+            raise VaultError("Vault database unavailable") from None
 
     def complete_downstream(self, project, scope, operation, value, export, *, export_value=None, export_environment="preview"):
         """Commit the encrypted receipt, optional export, and operation atomically."""
-        with closing(self._connect()) as db, db:
-            for env, name in [(scope, operation)] + ([(export_environment, export)] if export else []):
-                nonce = secrets.token_bytes(12)
-                material = export_value if env == export_environment and export_value is not None else value
-                data = self.cipher.encrypt(nonce, material.encode(), self._aad(project, env, name))
-                cur = db.execute("INSERT INTO secrets VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT DO NOTHING",
-                                 (project, env, name, nonce, data))
+        entries = [(scope, operation, value)]
+        if export:
+            entries.append((export_environment, export, export_value if export_value is not None else value))
+        for _, _, material in entries:
+            if not isinstance(material, str) or not material:
+                raise VaultError("Empty credentials are not allowed")
+        try:
+            with closing(self._connect()) as db, db:
+                for env, name, material in entries:
+                    nonce = secrets.token_bytes(12)
+                    data = self.cipher.encrypt(nonce, material.encode(), self._aad(project, env, name))
+                    cur = db.execute("INSERT INTO secrets VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT DO NOTHING",
+                                     (project, env, name, nonce, data))
+                    if not cur.rowcount:
+                        raise VaultError("Refusing existing value")
+                    db.execute("INSERT INTO audit(project,environment,name,action) VALUES (?,?,?,?)",
+                               (project, env, name, "downstream_receipt"))
+                cur = db.execute("UPDATE operations SET state='complete' WHERE scope=? AND operation=? AND project=? AND state='claimed'",
+                                 (scope, operation, project))
                 if not cur.rowcount:
-                    raise VaultError("Refusing existing value")
-                db.execute("INSERT INTO audit(project,environment,name,action) VALUES (?,?,?,?)",
-                           (project, env, name, "downstream_receipt"))
-            cur = db.execute("UPDATE operations SET state='complete' WHERE scope=? AND operation=? AND project=? AND state='claimed'",
-                             (scope, operation, project))
-            if not cur.rowcount:
-                raise VaultError("Missing operation claim")
+                    raise VaultError("Missing operation claim")
+        except sqlite3.Error:
+            raise VaultError("Vault database unavailable") from None
 
     def recent_operations(self, project, limit=30):
         with closing(self._connect()) as db:

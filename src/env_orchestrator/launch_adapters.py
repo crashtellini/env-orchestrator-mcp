@@ -9,7 +9,7 @@ from urllib.parse import quote
 import httpx
 
 from .deploy import DEPLOY_ID, SHA
-from .policy import ACCOUNT_ID, NAME, UUID
+from .policy import ACCOUNT_ID, NAME, UUID, PolicyError
 from .providers import ProviderError, validate_runtime_value
 
 
@@ -42,8 +42,10 @@ def cf_result(data, *, list_result=False, bounded=False):
         info = data.get("result_info")
         if bounded and isinstance(result,list):
             return result
+        total_pages = info.get("total_pages", 1)
         if (not isinstance(result,list) or not isinstance(info,dict)
-                or info.get("total_pages",1) != 1 or info.get("cursor") or info.get("next_cursor")
+                or total_pages not in (0, 1) or (total_pages == 0 and len(result) != 0)
+                or info.get("cursor") or info.get("next_cursor")
                 or info.get("total_count") != len(result)):
             raise ProviderError("Incomplete Cloudflare inventory")
     elif not isinstance(result,dict):
@@ -146,7 +148,7 @@ class Hosting:
                 if not isinstance(target,list) or any(not isinstance(t,str) for t in target):
                     result[name]="ambiguous"
                     continue
-                if "production" not in target and not row.get("customEnvironmentIds") and not row.get("gitBranch"):
+                if "production" not in target and not row.get("customEnvironmentIds"):
                     continue
                 classification = ("secret" if row.get("type")=="sensitive" else
                                   "public" if row.get("visibility")=="config" else
@@ -213,6 +215,7 @@ class Hosting:
         candidate = self.candidate()
         if not candidate:
             return {"state":"awaiting_git_production_build"}
+        self.c.assert_approved()
         if not self.c.vault.claim(self.scope,op,self.p.slug):
             return {"state":"deployment_claimed_no_retry"}
         try:
@@ -229,7 +232,7 @@ class Hosting:
                 if not isinstance(data.get("id"),str) or not DEPLOY_ID.fullmatch(data["id"]):
                     raise ProviderError("Unexpected Vercel production deployment receipt")
             self.c.vault.finish(self.scope,op,"requested",data["id"])
-        except ProviderError:
+        except (ProviderError, PolicyError):
             self.c.vault.finish(self.scope,op,"uncertain")
             return {"state":"deployment_uncertain_no_retry"}
         return self.deployment_status(("requested",data["id"]))
@@ -283,6 +286,7 @@ class Hosting:
         if self.domain() is not None:
             return True
         op = "attach:"+self.l.hostname
+        self.c.assert_approved()
         if not self.c.vault.claim(self.scope,op,self.p.slug):
             return False
         try:
@@ -292,7 +296,7 @@ class Hosting:
             if data.get("name")!=self.l.hostname:
                 raise ProviderError("Domain attachment not verified")
             self.c.vault.finish(self.scope,op,"requested")
-        except ProviderError:
+        except (ProviderError, PolicyError):
             self.c.vault.finish(self.scope,op,"uncertain")
             return False
         return self.domain() is not None
@@ -404,8 +408,14 @@ class DNS:
                 and isinstance(row.get("content"),str) and row["content"].rstrip(".").lower()=="pixie.porkbun.com")
 
     def create_zone(self,scope):
-        if not self.c.vault.claim(scope,"create",self.c.project.slug):
+        self.c.assert_approved()
+        existing=self.c.vault.operation(scope,"create")
+        if existing:
+            if self.c.vault.operation_project(scope,"create")!=self.c.project.slug or existing[0]!="requested":
+                raise ProviderError("Cloudflare zone creation outcome uncertain; owner review required")
             return False
+        if not self.c.vault.claim(scope,"create",self.c.project.slug):
+            raise ProviderError("Cloudflare zone creation already claimed; owner review required")
         try:
             self.c.assert_approved()
             data=cf_result(self.api.call("POST","/zones",payload={
@@ -415,9 +425,9 @@ class DNS:
                 raise ProviderError("New zone not verified")
             self.c.vault.finish(scope,"create","requested",data["id"])
             return True
-        except ProviderError:
+        except (ProviderError, PolicyError):
             self.c.vault.finish(scope,"create","uncertain")
-            return False
+            raise ProviderError("Cloudflare zone creation outcome uncertain; owner review required") from None
 
     def prepare(self):
         """Optional first-time zone creation and default NS delegation; never migrate an existing domain."""
@@ -483,8 +493,14 @@ class DNS:
             raise ProviderError("Non-default nameservers; refusing delegation")
         check_blank()
         op="delegate-new-porkbun"
-        if not self.c.vault.claim(scope,op,self.c.project.slug):
+        existing=self.c.vault.operation(scope,op)
+        if existing:
+            if self.c.vault.operation_project(scope,op)!=self.c.project.slug or existing[0]!="requested":
+                raise ProviderError("Nameserver delegation outcome uncertain; owner review required")
             return False
+        self.c.assert_approved()
+        if not self.c.vault.claim(scope,op,self.c.project.slug):
+            raise ProviderError("Nameserver delegation already claimed; owner review required")
         try:
             # Owner-approved one-way change from the registrar defaults only.
             self.c.assert_approved()
@@ -495,8 +511,9 @@ class DNS:
             if result.get("status")!="SUCCESS":
                 raise ProviderError("Nameserver update not verified")
             self.c.vault.finish(scope,op,"requested")
-        except ProviderError:
+        except (ProviderError, PolicyError):
             self.c.vault.finish(scope,op,"uncertain")
+            raise ProviderError("Nameserver delegation outcome uncertain; owner review required") from None
         return False
 
     def records(self,name):
@@ -556,6 +573,7 @@ class DNS:
         parking_id = next((r["id"] for r in self.records(name) if self.parking_record(r)),None) if parking else None
         scope=f"dns:{self.l.dns_provider}:{self.zone or self.l.apex}"
         op=("replace-default-parking:" if parking else "create:")+name+":"+kind
+        self.c.assert_approved()
         if not self.c.vault.claim(scope,op,self.c.project.slug):
             return False
         try:
@@ -587,14 +605,14 @@ class DNS:
             elif state!="present":
                 raise ProviderError("DNS conflict after claim")
             self.c.vault.finish(scope,op,"requested")
-        except ProviderError:
+        except (ProviderError, PolicyError):
             self.c.vault.finish(scope,op,"uncertain")
             return False
         return self.inspect(name,kind,value)=="present"
 
 
-def public_https(hostname,path):
-    """A public-IP-pinned TLS request: no redirects, private destinations or raw body."""
+def public_https_status(hostname, path):
+    """A public-IP-pinned TLS request: returns HTTP status code or None; no redirects, private destinations or raw body."""
     try:
         addresses=socket.getaddrinfo(hostname,443,type=socket.SOCK_STREAM)
         ips=list(dict.fromkeys(row[4][0] for row in addresses))
@@ -608,23 +626,37 @@ def public_https(hostname,path):
                     return False
             return True
         if not ips or any(not safe_ip(ip) for ip in ips):
-            return False
+            return None
         # Connect to a resolved, validated address (no second DNS lookup of hostname),
         # while validating the original hostname against the TLS certificate.
         class Pinned(http.client.HTTPSConnection):
             def connect(self):
-                raw=socket.create_connection((ips[0],443),timeout=8)
-                try:
-                    self.sock=self._context.wrap_socket(raw,server_hostname=hostname)
-                except BaseException:
-                    raw.close()
-                    raise
+                last_err = None
+                for ip in ips:
+                    try:
+                        raw = socket.create_connection((ip, 443), timeout=8)
+                    except OSError as err:
+                        last_err = err
+                        continue
+                    try:
+                        self.sock = self._context.wrap_socket(raw, server_hostname=hostname)
+                        return
+                    except BaseException:
+                        raw.close()
+                        raise
+                raise last_err or OSError("Unable to connect to validated public IP")
         conn=Pinned(hostname,443,timeout=8,context=ssl.create_default_context())
         try:
             conn.request("GET",path,headers={"Host":hostname,"Connection":"close","User-Agent":"env-orchestrator-health/0.9"})
             response=conn.getresponse()
-            return 200<=response.status<300
+            return response.status
         finally:
             conn.close()
     except (OSError,ValueError,http.client.HTTPException):
-        return False
+        return None
+
+
+def public_https(hostname,path):
+    """A public-IP-pinned TLS request: no redirects, private destinations or raw body."""
+    status = public_https_status(hostname, path)
+    return status is not None and 200 <= status < 300
