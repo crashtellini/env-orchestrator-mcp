@@ -86,7 +86,7 @@ or unsupported response fails closed.
 Writes require preview permission and a separate explicit sandbox-write grant.
 The app never forwards arbitrary calls, audit data, provider responses, OAuth
 tokens, arbitrary SQL, arbitrary code, or arbitrary URLs. Cloudflare's generic
-code execution is never callable. Stripe refunds, charges, customers, webhooks,
+code execution is never callable. Stripe refunds, charges, customers, live-mode webhooks,
 updates, deletions, and live-mode writes are out of scope. Before a mutation,
 a durable local claim is taken; completion and encrypted receipt/export are
 committed atomically. Ambiguous remote results require manual owner review and
@@ -104,3 +104,5 @@ A local agent with unrestricted filesystem/shell access as the owner can
 bypass the policy boundary; use least-privileged agent runtimes. Owner enrollment
 and token refresh remain human steps. No provider credentials or real project
 configurations belong in the public repo.
+
+For v0.7 optional Stripe sandbox webhook creation and Pages preview rebuild, see [pilot onboarding](pilot.md).

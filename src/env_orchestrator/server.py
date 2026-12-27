@@ -12,11 +12,12 @@ from .providers import ProviderError
 from .provision import VercelProjects, effective_project, plan_provision as project_plan, provision, provisioning_status
 from .discovery import discover
 from .destinations import GitHubSecrets, CloudflareWorkers, CloudflarePages, SupabaseEdgeSecrets
-from .deploy import PreviewDeployment
+from .deploy import PreviewDeployment, PagesPreviewDeployment
 from .local_env import LocalEnv
 from .reconcile import effective_variables, select_variables, blocked_variables
+from .pilot import local_readiness
 
-def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None) -> FastMCP:
+def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None, webhook_factory=None) -> FastMCP:
     options = {}
     if http_port is not None:
         options = {"stateless_http": True, "json_response": True, "streamable_http_path": "/",
@@ -24,7 +25,7 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
                    "transport_security": TransportSecuritySettings(
                        enable_dns_rebinding_protection=True,
                        allowed_hosts=[f"127.0.0.1:{http_port}"], allowed_origins=[])}
-    downstream = Gateway(project, vault, downstream_factory)
+    downstream = Gateway(project, vault, downstream_factory, webhook_factory)
     mcp = FastMCP("env-orchestrator", **options, instructions=(
         "Use project_status, discover_environment, plan_requested_variables and ensure_environment to resolve and distribute variables across enrolled platforms. For opted-in new projects use plan_provision then provision_project. sync_environment can create missing "
         "pre-authorized non-production variables; it never exposes values or changes production. "
@@ -136,6 +137,10 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             raise PolicyError("Deployment is not enrolled")
         if deployment_factory:
             return deployment_factory()
+        if project.pages_deploy:
+            return PagesPreviewDeployment(project, vault,
+                vault._read(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"),
+                vault._read(project.slug, "provider", "GITHUB_TOKEN"))
         return PreviewDeployment(project, vault, vault._read(project.slug, "provider", "VERCEL_TOKEN"),
                                  vault._read(project.slug, "provider", "GITHUB_TOKEN"))
     def deployment_action(action):
@@ -201,12 +206,27 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             "cloudflare_workers": dict(project.cloudflare_workers),
             "cloudflare_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_TOKEN"),
             "deployment_branch": project.deploy_branch,
+            "deployment_provider": ("cloudflare_pages" if project.pages_deploy else "vercel") if project.deploy_branch else None,
             "cloudflare_pages_project": project.pages_project,
             "cloudflare_pages_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"),
+            "infisical_enrolled": bool(project.infisical_project) and all(
+                vault.exists(project.slug, "provider", key)
+                for key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET")),
             "local_files": dict(project.local_files),
             "auto_generated": project.generated_rule.manifest() if project.generated_rule else None,
             "variables": [{"name": v.name, "source": v.source, "environments": sorted(v.environments),
                            "classification": v.classification, "destinations": sorted(v.destinations)} for v in effective_variables(project, vault).variables]}
+    @mcp.tool()
+    def environment_readiness(environment: str) -> dict:
+        """Inspect local enrollment prerequisites and live destination metadata, without writes or secret values."""
+        try:
+            report = local_readiness(project, vault, environment)
+            inventory = all_destinations(plan, environment)
+            report["inventory"] = inventory
+            return report
+        except (PolicyError, VaultError):
+            return {"status": "blocked_or_unavailable"}
+
     @mcp.tool()
     def plan_environment(environment: str, destination: str = "vercel") -> dict:
         """Inspect enrolled destination metadata and produce a safe, read-only reconciliation plan."""
@@ -278,7 +298,7 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
 
     @mcp.tool()
     def plan_deployment() -> dict:
-        """Verify the linked existing Vercel project and pinned preview branch before deployment."""
+        """Verify the linked hosting project and pinned preview branch before deployment."""
         return deployment_action("plan")
     @mcp.tool()
     def deploy_preview() -> dict:
@@ -292,15 +312,15 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
         """Poll the most recent recorded deployment; check build readiness and optional safe HTTP health path."""
         return deployment_action("verify_latest")
     @mcp.tool()
-    def orchestrate_preview() -> dict:
+    async def orchestrate_preview() -> dict:
         """Preflight deployment, reconcile all preview destinations, then deploy if ready. Poll separately."""
         preflight = deployment_action("plan")
         if preflight.get("state") == "requested":
             return {"deployment": deployment_action("verify_latest")}
-        if preflight.get("state") != "ready_to_deploy":
+        if preflight.get("state") not in {"ready_to_deploy", "awaiting_git_preview"}:
             return {"deployment": preflight}
-        reconciliation = all_destinations(sync, "preview")
-        if "destinations" not in reconciliation or any(
+        reconciliation = await ensure_environment("preview")
+        if not reconciliation.get("destinations") or any(
                 result.get("status") != "present_unverified" for result in reconciliation["destinations"].values()):
             return {"state": "environment_not_ready", "reconciliation": reconciliation}
         return {"reconciliation": reconciliation, "deployment": deploy_preview()}

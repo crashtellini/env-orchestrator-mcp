@@ -4,6 +4,7 @@ from .vault import Vault
 from .providers import Destination, Source, ProviderError, validate_runtime_value
 from .local_env import LocalEnv
 from .supabase import Supabase
+from .infisical import Infisical
 
 ACTIONS = {"create", "generate_and_create", "resolve_and_create"}
 
@@ -36,6 +37,11 @@ def plan(project: Project, vault: Vault, provider: Destination, environment: str
                 action = "resolve_and_create"
             except (ProviderError, ValueError):
                 action = "needs_local_source"
+        elif var.source == "infisical":
+            action = "resolve_and_create" if all(
+                vault.exists(project.slug, "provider", key)
+                for key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET")
+            ) else "needs_source_enrollment"
         elif var.source in SUPABASE_SOURCES:
             action = "resolve_and_create" if (
                 var.source == "supabase_url" or vault.exists(project.slug, "provider", "SUPABASE_TOKEN")
@@ -68,6 +74,10 @@ def sync(project: Project, vault: Vault, provider: Destination, environment: str
             owned_source = None
             try:
                 resolver = LocalEnv(project, environment) if var.source == "local_env" else source
+                if resolver is None and var.source == "infisical":
+                    owned_source = resolver = Infisical(project,
+                        vault._read(project.slug, "provider", "INFISICAL_CLIENT_ID"),
+                        vault._read(project.slug, "provider", "INFISICAL_CLIENT_SECRET"))
                 if resolver is None:
                     token = vault._read(project.slug, "provider", "SUPABASE_TOKEN") if var.source != "supabase_url" else None
                     owned_source = resolver = Supabase(project, token)

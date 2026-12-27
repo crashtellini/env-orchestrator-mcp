@@ -79,7 +79,7 @@ class LocalEnv:
             raise ProviderError("Local dotenv unavailable or unsafe") from None
 
     @staticmethod
-    def contents(fd):
+    def contents(fd, *, allow_multiline=False):
         if fd is None:
             return b"", {}
         os.lseek(fd, 0, os.SEEK_SET)
@@ -95,7 +95,7 @@ class LocalEnv:
                 if binding.key is None:
                     continue
                 if (not NAME.fullmatch(binding.key) or binding.key in bindings or binding.value is None
-                        or "\n" in binding.value or "\r" in binding.value):
+                        or (not allow_multiline and ("\n" in binding.value or "\r" in binding.value))):
                     raise ProviderError("Ambiguous or unsupported dotenv assignment")
                 bindings[binding.key] = binding.value
             return raw, bindings

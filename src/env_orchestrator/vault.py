@@ -165,12 +165,13 @@ class Vault:
             db.execute("UPDATE operations SET state=?,receipt=? WHERE scope=? AND operation=? AND state='claimed'",
                        (state, receipt, scope, operation))
 
-    def complete_downstream(self, project, scope, operation, value, export):
+    def complete_downstream(self, project, scope, operation, value, export, *, export_value=None):
         """Commit the encrypted receipt, optional export, and operation atomically."""
         with closing(self._connect()) as db, db:
             for env, name in [(scope, operation)] + ([("preview", export)] if export else []):
                 nonce = secrets.token_bytes(12)
-                data = self.cipher.encrypt(nonce, value.encode(), self._aad(project, env, name))
+                material = export_value if env == "preview" and export_value is not None else value
+                data = self.cipher.encrypt(nonce, material.encode(), self._aad(project, env, name))
                 cur = db.execute("INSERT INTO secrets VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT DO NOTHING",
                                  (project, env, name, nonce, data))
                 if not cur.rowcount:

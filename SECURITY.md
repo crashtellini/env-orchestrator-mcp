@@ -44,3 +44,14 @@ GitHub/Cloudflare. Its inventory may contain provider values/digests; they are
 discarded. No live accounts were used. Cross-platform inventory preflight
 reduces inconsistent value generation, but existing values remain unverified
 and distributed writes are not a remote atomic transaction.
+
+v0.7 adds preview policy preparation, bulk import, a scoped Infisical US
+Cloud credential source, and verified Pages preview rebuilds. Bulk import
+never replaces an existing canonical value. Infisical uses a machine identity
+and exact project/environment/folder/name; imports and expansion are disabled.
+Cached credentials are not rotated. Test-mode Stripe webhook creation requires
+an explicitly approved Pages branch/path/event allowlist and verified
+non-production linkage, records the endpoint ID and separate signing secret
+atomically, and refuses existing URLs. Provider changes by external writers
+remain outside the local transaction boundary. Do not change a Pages
+production branch concurrently with a rebuild or webhook request.

@@ -98,6 +98,21 @@ def parse_downstreams(raw, project):
                         or not isinstance(params["currency"], str) or not re.fullmatch(r"[a-z]{3}", params["currency"])
                         or type(params["unit_amount"]) is not int or not 0 <= params["unit_amount"] <= 10000000):
                     reject()
+            elif provider == "stripe" and op == "create_webhook" and writes:
+                from .stripe_webhook import EVENTS
+                if (not project.pages_deploy or not project.deploy_branch
+                        or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", project.deploy_branch)
+                        or set(params) != {"path", "enabled_events"}
+                        or not isinstance(params["path"], str)
+                        or not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+){0,8}", params["path"])
+                        or not isinstance(params["enabled_events"], list)
+                        or not 1 <= len(params["enabled_events"]) <= len(EVENTS)
+                        or any(not isinstance(e, str) or e not in EVENTS for e in params["enabled_events"])
+                        or len(set(params["enabled_events"])) != len(params["enabled_events"])
+                        or export != "STRIPE_WEBHOOK_SECRET"
+                        or not any(v.name == export and v.classification == "secret" and v.source == "vault"
+                                   and "preview" in v.environments for v in project.variables)):
+                    reject()
             elif provider == "supabase" and op == "get_project_url" and params == {} and export is None:
                 pass
             elif provider == "github" and op == "list_branches" and params == {} and export is None:
@@ -180,9 +195,10 @@ def result_object(result):
 
 
 class Gateway:
-    def __init__(self, project, vault, session_factory=None):
+    def __init__(self, project, vault, session_factory=None, webhook_factory=None):
         self.project, self.vault = project, vault
         self.session_factory = session_factory or native_session
+        self.webhook_factory = webhook_factory
 
     def spec(self, provider):
         return next((s for s in self.project.downstreams if s.provider == provider), None)
@@ -231,6 +247,24 @@ class Gateway:
             token = self.vault._read(self.project.slug, "downstream", provider)
             validate_token(provider, token)
             args = json.loads(action.args_json)
+            if action.operation == "create_webhook":
+                self.project.assert_write("preview")
+                if self.vault.exists(self.project.slug, "preview", action.export):
+                    return {"state": "export_already_enrolled"}
+                from .stripe_webhook import StripeWebhook
+                adapter = (self.webhook_factory(self.project, self.vault, token) if self.webhook_factory
+                           else StripeWebhook(self.project, self.vault, token))
+                try:
+                    url = adapter.preflight(action, args)
+                    if not self.vault.claim(scope, name, self.project.slug):
+                        return {"state": "owner_review_required"}
+                    claimed = True
+                    receipt, secret = adapter.create(action, args, url)
+                    self.vault.complete_downstream(self.project.slug, scope, name, receipt,
+                                                   action.export, export_value=secret)
+                    return {"state": "complete", "receipt_recorded": True, "export": action.export}
+                finally:
+                    adapter.close()
             writing = action.kind is not None
             if writing:
                 self.project.assert_write("preview")

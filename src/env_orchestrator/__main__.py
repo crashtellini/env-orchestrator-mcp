@@ -14,12 +14,18 @@ from .dashboard import run_dashboard
 from .local_gateway import serve as serve_gateway, config as gateway_config
 from .downstream import validate_token, PROFILES
 from .reconcile import effective_variables
+from .pilot import prepare_pilot, bulk_import, local_readiness
 from .providers import reject_live_stripe, ProviderError
 
 def prompt_secret(label: str) -> str:
     if not sys.stdin.isatty():
         raise VaultError("Credential enrollment requires a local interactive terminal")
     return getpass.getpass(label)
+
+def owner_input(label):
+    print(label, end="", file=sys.stderr, flush=True)
+    return input()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -34,6 +40,32 @@ def main():
     d.add_argument("--destination", choices=["vercel", "cloudflare_pages"], default="vercel")
     d.add_argument("--pages-account")
     d.add_argument("--pages-project")
+    pilot = sub.add_parser("prepare-pilot", help="Resolve a read-only draft into an owner reviewable preview policy")
+    pilot.add_argument("manifest", type=Path)
+    pilot.add_argument("repository_root", type=Path)
+    pilot.add_argument("--project-id")
+    pilot.add_argument("--team-id")
+    pilot.add_argument("--pages-account")
+    pilot.add_argument("--pages-project")
+    pilot.add_argument("--supabase-preview-ref")
+    pilot.add_argument("--preview-branch")
+    pilot.add_argument("--local-file")
+    pilot.add_argument("--generated", action="append", default=[])
+    pilot.add_argument("--infisical-project")
+    pilot.add_argument("--infisical-environment")
+    pilot.add_argument("--infisical-name", action="append", default=[])
+    pilot.add_argument("--stripe-catalog", type=Path)
+    pilot.add_argument("--stripe-webhook-path")
+    pilot.add_argument("--stripe-event", action="append", default=[])
+    pilot.add_argument("--generated-prefix")
+    pilot.add_argument("--generated-limit", type=int, default=8)
+    pilot.add_argument("--allow-preview-writes", action="store_true")
+    for cmd in ("doctor", "import-dotenv"):
+        check = sub.add_parser(cmd)
+        check.add_argument("project")
+        check.add_argument("environment", choices=["development", "preview"])
+        if cmd == "import-dotenv":
+            check.add_argument("--apply", action="store_true")
     dash = sub.add_parser("dashboard")
     dash.add_argument("--port", type=int, default=8765)
     http = sub.add_parser("serve-http")
@@ -42,7 +74,7 @@ def main():
     amendment.add_argument("manifest", type=Path)
     enroll = sub.add_parser("register")
     enroll.add_argument("manifest", type=Path)
-    for cmd in ("enroll-token", "enroll-value", "serve", "mcp-config", "enroll-mcp-token", "gateway-token", "gateway-config", "recover-generated-value"):
+    for cmd in ("enroll-token", "enroll-value", "serve", "mcp-config", "enroll-mcp-token", "gateway-token", "gateway-config", "recover-generated-value", "enroll-infisical"):
         p = sub.add_parser(cmd)
         p.add_argument("project")
         if cmd == "enroll-token":
@@ -59,6 +91,22 @@ def main():
         if args.command == "draft":
             print(json.dumps(draft(args.repository_root, args.slug, args.project_id, args.team_id, destination=args.destination,
                                   pages_account=args.pages_account, pages_project=args.pages_project), indent=2))
+            return
+        if args.command == "prepare-pilot":
+            data = json.loads(args.manifest.read_text(encoding="utf-8"))
+            if args.allow_preview_writes and (not sys.stdin.isatty() or
+                    owner_input("Approve preview-only write policy for the supplied isolated resources? Type the project slug: ") != data.get("slug")):
+                raise PolicyError("Owner confirmation required")
+            result = prepare_pilot(data, root=args.repository_root, project_id=args.project_id,
+                team_id=args.team_id, pages_account=args.pages_account, pages_project=args.pages_project,
+                supabase_ref=args.supabase_preview_ref, branch=args.preview_branch, local_file=args.local_file,
+                generated=args.generated, infisical_project=args.infisical_project,
+                infisical_environment=args.infisical_environment, infisical_names=args.infisical_name,
+                allow_preview=args.allow_preview_writes,
+                stripe_catalog=json.loads(args.stripe_catalog.read_text(encoding="utf-8")) if args.stripe_catalog else None,
+                webhook_path=args.stripe_webhook_path, webhook_events=args.stripe_event,
+                generated_prefix=args.generated_prefix, generated_limit=args.generated_limit)
+            print(json.dumps(result, indent=2))
             return
         state = private_dir(args.state)
         registry = private_dir(state/"projects")
@@ -103,7 +151,14 @@ def main():
             print(gateway_config(project, args.port))
             return
         vault = Vault(state, mac_keychain_key(state))
-        if args.command == "gateway-token":
+        if args.command == "doctor":
+            print(json.dumps(local_readiness(project, vault, args.environment), indent=2))
+        elif args.command == "import-dotenv":
+            if args.apply and (not sys.stdin.isatty() or
+                    input(f"Import approved missing values from the enrolled NON-PRODUCTION file for {project.slug}? Type slug: ") != project.slug):
+                raise PolicyError("Owner confirmation required")
+            print(json.dumps(bulk_import(project, vault, args.environment, apply=args.apply), indent=2))
+        elif args.command == "gateway-token":
             if not sys.stdin.isatty() or not sys.stdout.isatty():
                 raise VaultError("Local interactive terminal required")
             if input(f"Issue/replace local client capability for {project.slug}? Type slug: ") != project.slug:
@@ -119,6 +174,16 @@ def main():
             validate_token(args.provider, token)
             vault._write(project.slug, "downstream", args.provider, token, replace=True)
             print("Downstream MCP credential stored.")
+        elif args.command == "enroll-infisical":
+            if not project.infisical_project:
+                raise PolicyError("No Infisical source registered")
+            client_id = prompt_secret("Infisical machine identity client ID: ")
+            client_secret = prompt_secret("Infisical machine identity client secret: ")
+            if not client_id.strip() or not client_secret.strip():
+                raise VaultError("Empty credential")
+            vault._write(project.slug, "provider", "INFISICAL_CLIENT_ID", client_id, replace=True)
+            vault._write(project.slug, "provider", "INFISICAL_CLIENT_SECRET", client_secret, replace=True)
+            print("Infisical machine credentials stored.")
         elif args.command == "enroll-token":
             if args.provider == "vercel" and not (project.project_id or project.provision_name):
                 raise PolicyError("No Vercel integration registered")

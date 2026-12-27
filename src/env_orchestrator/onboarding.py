@@ -48,6 +48,12 @@ def additive_amend(old, new):
     for field in ("supabase_refs", "github_environments", "cloudflare_workers", "local_files"):
         if not set(getattr(old, field)) <= set(getattr(new, field)):
             raise PolicyError("Existing provider scope cannot change")
+    if old.deploy_branch and old.pages_deploy != new.pages_deploy:
+        raise PolicyError("Existing deployment provider cannot change")
+    if old.infisical_project and (old.infisical_project != new.infisical_project
+            or old.infisical_path != new.infisical_path
+            or not set(old.infisical_environments) <= set(new.infisical_environments)):
+        raise PolicyError("Existing Infisical source coordinates cannot change")
     if not old.auto_create <= new.auto_create:
         raise PolicyError("Amendment must be additive; stop server before revoking policy")
     if old.supabase_edge_write and not new.supabase_edge_write:

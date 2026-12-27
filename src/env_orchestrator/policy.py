@@ -14,7 +14,7 @@ SUPABASE_REF = re.compile(r"^[a-z0-9]{20}$")
 KEY_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 PUBLIC_PREFIXES = ("NEXT_PUBLIC_", "VITE_", "PUBLIC_", "REACT_APP_", "EXPO_PUBLIC_", "NUXT_PUBLIC_", "GATSBY_", "SVELTE_PUBLIC_")
 SUPABASE_SOURCES = frozenset({"supabase_url", "supabase_publishable", "supabase_secret"})
-SOURCES = frozenset({"vault", "generated", "local_env"}) | SUPABASE_SOURCES
+SOURCES = frozenset({"vault", "generated", "local_env", "infisical"}) | SUPABASE_SOURCES
 DESTINATIONS = frozenset({"vercel", "github", "cloudflare", "cloudflare_pages", "local", "supabase_edge"})
 LOCAL_FILES = {"development": {".env.local", ".env.development.local", ".dev.vars", ".dev.vars.development"},
                "preview": {".env.preview.local", ".dev.vars.preview"}}
@@ -22,6 +22,8 @@ SCOPE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
 WORKER_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 ACCOUNT_ID = re.compile(r"^[a-f0-9]{32}$")
 BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_/-]{0,127}$")
+UUID = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+INFISICAL_PATH = re.compile(r"^/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?$")
 HEALTH_PATH = re.compile(r"^/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]*$")
 
 class PolicyError(ValueError):
@@ -87,6 +89,10 @@ class Project:
     local_files: tuple[tuple[str, str], ...] = ()
     generated_rule: GeneratedRule | None = None
     supabase_edge_write: bool = False
+    pages_deploy: bool = False
+    infisical_project: str | None = None
+    infisical_environments: tuple[tuple[str, str], ...] = ()
+    infisical_path: str = "/"
 
     def for_environment(self, environment: str, destination: str | None = None) -> tuple[Variable, ...]:
         valid_env(environment)
@@ -157,7 +163,12 @@ class Project:
                 "allow_nonatomic_create": True, "allow_preview_config": True}
         if self.deploy_branch:
             result["deployment"] = {"branch": self.deploy_branch, "allow_preview": True,
+                                    **({"provider": "cloudflare_pages"} if self.pages_deploy else {}),
                                     **({"health_path": self.health_path} if self.health_path else {})}
+        if self.infisical_project:
+            result["infisical"] = {"project_id": self.infisical_project,
+                                   "environments": dict(self.infisical_environments),
+                                   "secret_path": self.infisical_path}
         if self.local_files:
             result["local_env"] = {"files": dict(self.local_files)}
         if self.generated_rule:
@@ -189,7 +200,7 @@ def _scopes(raw, regex):
     return tuple(sorted(raw.items()))
 
 def parse_manifest(obj: dict) -> Project:
-    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "deployment", "auto_create", "variables", "downstream_mcp", "local_env", "auto_generated"})
+    _only(obj, {"slug", "repository", "repository_root", "vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "deployment", "auto_create", "variables", "downstream_mcp", "local_env", "auto_generated", "infisical"})
     try:
         slug, repository, target = obj["slug"], obj["repository"], obj.get("vercel", {})
         if not PROJECT.fullmatch(slug) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository) or repository.split("/")[1] in {".", ".."}:
@@ -252,18 +263,36 @@ def parse_manifest(obj: dict) -> Project:
             pages_account, pages_project = pages["account_id"], pages["project_name"]
             if not ACCOUNT_ID.fullmatch(pages_account) or not WORKER_NAME.fullmatch(pages_project):
                 raise PolicyError("Use exact Pages account ID and project name")
-        deploy_branch, health_path = None, None
+        deploy_branch, health_path, pages_deploy = None, None, False
         if "deployment" in obj:
             deploy = obj["deployment"]
-            _only(deploy, {"branch", "allow_preview", "health_path"})
+            _only(deploy, {"branch", "allow_preview", "health_path", "provider"})
+            deployment_provider = deploy.get("provider", "vercel")
+            if deployment_provider not in {"vercel", "cloudflare_pages"}:
+                raise PolicyError("Unknown deployment provider")
+            pages_deploy = deployment_provider == "cloudflare_pages"
             deploy_branch, health_path = deploy["branch"], deploy.get("health_path")
-            if (deploy.get("allow_preview") is not True or not pid or not tid or "preview" not in auto
+            if (deploy.get("allow_preview") is not True or "preview" not in auto
+                    or (not pages_project if pages_deploy else not (pid and tid))
                     or not BRANCH.fullmatch(deploy_branch) or ".." in deploy_branch
                     or "//" in deploy_branch or deploy_branch.endswith("/")
                     or deploy_branch.lower() in {"main", "master", "production", "prod"}):
                 raise PolicyError("Preview deployment requires existing team project, preview permission and exact non-production branch")
             if health_path is not None and not HEALTH_PATH.fullmatch(health_path):
                 raise PolicyError("Health path must be a simple absolute URL path")
+        infisical_project, infisical_environments, infisical_path = None, (), "/"
+        if "infisical" in obj:
+            inf = obj["infisical"]
+            _only(inf, {"project_id", "environments", "secret_path"})
+            infisical_project = inf["project_id"]
+            infisical_path = inf.get("secret_path", "/")
+            if (not UUID.fullmatch(infisical_project) or not INFISICAL_PATH.fullmatch(infisical_path)
+                    or len(infisical_path) > 256):
+                raise PolicyError("Exact Infisical project UUID and folder required")
+            infisical_environments = _scopes(inf["environments"], PROJECT)
+            if any(slug not in {"dev", "development", "preview", "staging", "test", "sandbox", "qa"}
+                   for _, slug in infisical_environments):
+                raise PolicyError("Infisical sources require an explicitly non-production environment")
         local_files = ()
         if "local_env" in obj:
             raw_local = obj["local_env"]
@@ -328,6 +357,8 @@ def parse_manifest(obj: dict) -> Project:
                 raise PolicyError("Generated and privileged provider credentials must be private")
             if source == "local_env" and envs - dict(local_files).keys():
                 raise PolicyError("Local dotenv source requires an enrolled file for each environment")
+            if source == "infisical" and (not infisical_project or envs - dict(infisical_environments).keys()):
+                raise PolicyError("Infisical sources require an enrolled non-production environment")
             if source in SUPABASE_SOURCES and envs - set(refs):
                 raise PolicyError("Each provider-sourced environment requires its own enrolled project ref")
             key_ids = raw.get("source_key_ids", {})
@@ -346,7 +377,9 @@ def parse_manifest(obj: dict) -> Project:
             raise PolicyError("At least one destination must be enrolled")
         project = Project(slug, repository, pid, tid, auto, tuple(variables), tuple(sorted(refs.items())), provision_name, root, gh_envs, cf_account, cf_workers, deploy_branch, health_path, pages_account, pages_project)
         from .downstream import parse_downstreams
-        project = replace(project, local_files=local_files, generated_rule=rule, supabase_edge_write=edge_write)
+        project = replace(project, local_files=local_files, generated_rule=rule, supabase_edge_write=edge_write, pages_deploy=pages_deploy,
+                          infisical_project=infisical_project, infisical_environments=infisical_environments,
+                          infisical_path=infisical_path)
         return replace(project, downstreams=parse_downstreams(obj.get("downstream_mcp", {}), project))
     except (KeyError, TypeError):
         raise PolicyError("Invalid project manifest") from None

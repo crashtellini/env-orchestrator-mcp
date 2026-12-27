@@ -9,7 +9,7 @@ policy can connect Supabase credential sources, Vercel, GitHub Actions
 environment secrets, isolated Cloudflare Workers, Cloudflare Pages preview configuration, Supabase Edge secrets, and local Git-ignored dotenv files. It can also initiate and
 verify a Vercel preview build from an explicitly enrolled GitHub branch.
 
-**v0.6.0 · Pre-1.0 · macOS owner setup · Network-free tests**
+**v0.7.0 · Pre-1.0 · macOS owner setup · Network-free tests**
 
 ## What works today
 
@@ -18,6 +18,10 @@ verify a Vercel preview build from an explicitly enrolled GitHub branch.
 | Project-scoped MCP server (stdio) | Implemented |
 | Multi-project FastAPI MCP gateway (loopback Streamable HTTP) | Implemented; authenticated protocol tests |
 | Downstream hosted MCP connectivity | Stripe, GitHub, Supabase, Vercel, Cloudflare; fixed profiles |
+| Pilot onboarding, bulk dotenv import and readiness tool | Implemented; owner-reviewed private policies |
+| Infisical US Cloud source via Universal Auth | Implemented; exact single-secret read; mock-tested |
+| Stripe sandbox webhook → Pages preview signing secret | Implemented; fixed route/events, mock-tested |
+| Cloudflare Pages Git preview rebuild and verification | Implemented; existing matching preview; mock-tested |
 | Stripe sandbox product → price → preview variable | Implemented; mock-tested, not live-verified |
 | Owner-enrolled project and environment allowlists | Implemented |
 | AES-256-GCM encrypted SQLite vault, macOS Keychain master key | Implemented |
@@ -101,6 +105,14 @@ See [local gateway setup and provider matrix](docs/local-gateway.md) and
 [example policy](examples/downstream-stripe.json). Provider-side credentials
 are enrolled once by the owner; the gateway itself does not run or schedule
 agents, and must remain running on the same machine as the MCP client.
+
+## Existing-project pilot
+
+Use the [pilot onboarding guide](docs/pilot.md) to turn a names-only draft into a
+private reviewed policy, map supported credential sources, bulk import approved
+values, and check readiness. Existing projects can be enrolled without manually
+copying every environment variable. `orchestrate_preview` now runs the full
+autonomous environment workflow, including required downstream exports.
 
 ## Quick start (macOS)
 
@@ -327,8 +339,10 @@ missing preview variable. Public variables use `plain_text` and secrets use
 A Stripe live-mode secret key is rejected in preview. Other test/live
 credentials still require correct owner enrollment. Preview variables become
 available on appropriate subsequent deployments. Cloudflare Pages deployments
-continue through the project's existing Git integration or CI pipeline; this
-release does not trigger Pages deployments. For builds performed externally,
+start through the project's existing Git integration. With a separately enrolled
+preview deployment policy, the orchestrator can retry a verified existing preview
+for the exact current commit and check build readiness. It does not bootstrap
+the first preview. For builds performed externally,
 build-time variables may also need a separately enrolled CI destination.
 
 Like the other non-atomic providers, PATCH can overwrite an existing name if
@@ -427,6 +441,7 @@ or actual secrets are necessary.
 ## Next steps
 
 * Live sandbox verification with deliberately scoped provider accounts.
+* More credential source adapters, including email/push/shipping services; use the optional Infisical source or bulk import until then.
 * Additional credential sources, rotation and explicit recovery/owner revocation.
 * Supabase project provisioning, Git linking, first production deployment and
   broader deployment targets only under separately designed approval/budget rules.
