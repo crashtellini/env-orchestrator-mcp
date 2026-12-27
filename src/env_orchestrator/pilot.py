@@ -109,7 +109,7 @@ def prepare_pilot(draft, *, root, project_id=None, team_id=None,
     from .discovery import git, github_repo
     local = Path(project.repository_root)
     origin = git(local, "config", "--local", "--get-all", "remote.origin.url").splitlines()
-    if (Path(git(local, "rev-parse", "--show-toplevel").strip()) != local or len(origin) != 1
+    if (Path(git(local, "rev-parse", "--show-toplevel").strip()).resolve(strict=True) != local or len(origin) != 1
             or github_repo(origin[0]) != project.repository.lower()):
         raise PolicyError("Checkout origin mismatch")
     if local_file:

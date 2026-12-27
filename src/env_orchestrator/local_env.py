@@ -34,7 +34,7 @@ class LocalEnv:
     def check_checkout(self):
         root = self.root
         if (root.resolve(strict=True) != root or not root.is_dir()
-                or Path(git(root, "rev-parse", "--show-toplevel").strip()) != root):
+                or Path(git(root, "rev-parse", "--show-toplevel").strip()).resolve(strict=True) != root):
             raise ProviderError("Local checkout unavailable")
         origins = git(root, "config", "--local", "--get-all", "remote.origin.url").splitlines()
         if len(origins) != 1 or github_repo(origins[0]) != self.project.repository.lower():

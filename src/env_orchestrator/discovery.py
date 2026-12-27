@@ -25,8 +25,10 @@ def git(root, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
     try:
-        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=True,
-                           timeout=10, env=env)
+        r = subprocess.run(
+            ["git", "-C", str(root), "-c", "core.fsmonitor=false",
+             "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", *args],
+            capture_output=True, check=True, timeout=10, env=env)
         if len(r.stdout) > MAX_TOTAL:
             raise PolicyError("Repository inventory exceeds discovery limit")
         return r.stdout.decode("utf-8")

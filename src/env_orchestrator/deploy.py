@@ -103,6 +103,8 @@ class PreviewDeployment:
         op = "deploy:" + sha
         record = self.vault.operation(self.scope, op)
         if record:
+            if self.vault.operation_project(self.scope, op) != self.project.slug:
+                raise ProviderError("Deployment target claimed by another project")
             return {"state": record[0], "commit": sha, "deployment_id": record[1]}
         if not self.vault.claim(self.scope, op, self.project.slug):
             return {"state": "already_claimed", "commit": sha}
@@ -145,23 +147,36 @@ class PreviewDeployment:
             if not isinstance(host, str) or not HOST.fullmatch(host):
                 result["health"] = "unverified_host"
                 return result
-            try:
-                with httpx.Client(timeout=10, follow_redirects=False, trust_env=False,
-                                  transport=self.health_transport) as client:
-                    with client.stream("GET", f"https://{host}{self.project.health_path}") as response:
-                        result["health"] = "passed" if 200 <= response.status_code < 300 else "not_passed"
-                        result["health_status"] = response.status_code
-            except httpx.HTTPError:
-                result["health"] = "unavailable"
+            if self.health_transport is not None:
+                try:
+                    with httpx.Client(timeout=10, follow_redirects=False, trust_env=False,
+                                      transport=self.health_transport) as client:
+                        with client.stream("GET", f"https://{host}{self.project.health_path}") as response:
+                            result["health"] = "passed" if 200 <= response.status_code < 300 else "not_passed"
+                            result["health_status"] = response.status_code
+                except httpx.HTTPError:
+                    result["health"] = "unavailable"
+            else:
+                from .launch_adapters import public_https_status
+                status_code = public_https_status(host, self.project.health_path)
+                if status_code is None:
+                    result["health"] = "unavailable"
+                else:
+                    result["health"] = "passed" if 200 <= status_code < 300 else "not_passed"
+                    result["health_status"] = status_code
         return result
 
     def verify_latest(self):
-        for scope, operation, state, receipt, _ in self.vault.recent_operations(self.project.slug, limit=500):
-            if scope == self.scope and operation.startswith("deploy:"):
-                if state != "requested" or not receipt:
-                    return {"state": "owner_review_required"}
-                return self._verify(receipt, operation.removeprefix("deploy:"))
-        return {"state": "no_deployment_receipt"}
+        _, sha = self._preflight()
+        op = "deploy:" + sha
+        record = self.vault.operation(self.scope, op)
+        if not record:
+            return {"state": "no_deployment_receipt", "commit": sha}
+        if self.vault.operation_project(self.scope, op) != self.project.slug:
+            raise ProviderError("Deployment target claimed by another project")
+        if record[0] != "requested" or not record[1]:
+            return {"state": "owner_review_required", "commit": sha}
+        return self._verify(record[1], sha)
 
 
 class PagesPreviewDeployment:
@@ -274,6 +289,8 @@ class PagesPreviewDeployment:
         op = "deploy:" + sha
         record = self.vault.operation(self.scope, op)
         if record:
+            if self.vault.operation_project(self.scope, op) != self.project.slug:
+                raise ProviderError("Deployment target claimed by another project")
             return {"state": record[0], "commit": sha, "deployment_id": record[1]}
         candidate = self._candidate(pid, sha)
         stage = candidate.get("latest_stage") if candidate else None
@@ -314,7 +331,7 @@ class PagesPreviewDeployment:
         if ready and self.project.health_path:
             if not safe_url:
                 result["health"] = "unverified_host"
-            else:
+            elif self.health_transport is not None:
                 try:
                     with httpx.Client(timeout=10, follow_redirects=False, trust_env=False, transport=self.health_transport) as c:
                         with c.stream("GET", url + self.project.health_path) as response:
@@ -322,13 +339,25 @@ class PagesPreviewDeployment:
                             result["health_status"] = response.status_code
                 except httpx.HTTPError:
                     result["health"] = "unavailable"
+            else:
+                from .launch_adapters import public_https_status
+                host = url.removeprefix("https://")
+                status_code = public_https_status(host, self.project.health_path)
+                if status_code is None:
+                    result["health"] = "unavailable"
+                else:
+                    result["health"] = "passed" if 200 <= status_code < 300 else "not_passed"
+                    result["health_status"] = status_code
         return result
 
     def verify_latest(self):
         pid, sha = self._preflight()
-        record = self.vault.operation(self.scope, "deploy:" + sha)
+        op = "deploy:" + sha
+        record = self.vault.operation(self.scope, op)
         if not record:
             return {"state": "no_deployment_receipt", "commit": sha}
+        if self.vault.operation_project(self.scope, op) != self.project.slug:
+            raise ProviderError("Deployment target claimed by another project")
         if record[0] != "requested" or not record[1]:
             return {"state": "owner_review_required", "commit": sha}
         return self._verify(record[1], pid, sha)

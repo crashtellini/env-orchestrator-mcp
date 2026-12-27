@@ -15,10 +15,9 @@ from .local_gateway import serve as serve_gateway, config as gateway_config
 from .downstream import validate_token, PROFILES
 from .reconcile import effective_variables
 from .pilot import prepare_pilot, bulk_import, local_readiness
-from .providers import reject_live_stripe, ProviderError
+from .providers import reject_live_stripe, ProviderError, validate_runtime_value, validate_bearer_token
 from .registrar import DomainWorkflow, credential_names, validate_credentials
 from .launch import ProductionLaunch, credential_spec, validate_launch_credential, VALUE_ENV, CREDENTIAL_ENV
-from .providers import validate_runtime_value
 
 def prompt_secret(label: str) -> str:
     if not sys.stdin.isatty():
@@ -148,12 +147,19 @@ def main():
             return
         if args.command == "register":
             project = load_manifest(args.manifest)
+            # Re-serialize only validated fields before creating the target file.
+            serialized = json.dumps(project.to_manifest(), indent=2)
             target = registry/f"{project.slug}.json"
             fd = os.open(target, os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "w") as f:
-                # Re-serialize only validated fields. Unknown fields and values are not accepted.
-                obj = project.to_manifest()
-                json.dump(obj, f, indent=2)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(serialized)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except BaseException:
+                if target.exists():
+                    target.unlink()
+                raise
             print("Owner policy registered.")
             return
         if not PROJECT.fullmatch(args.project):
@@ -174,7 +180,7 @@ def main():
             print(json.dumps(local_readiness(project, vault, args.environment), indent=2))
         elif args.command == "import-dotenv":
             if args.apply and (not sys.stdin.isatty() or
-                    input(f"Import approved missing values from the enrolled NON-PRODUCTION file for {project.slug}? Type slug: ") != project.slug):
+                    owner_input(f"Import approved missing values from the enrolled NON-PRODUCTION file for {project.slug}? Type slug: ") != project.slug):
                 raise PolicyError("Owner confirmation required")
             print(json.dumps(bulk_import(project, vault, args.environment, apply=args.apply), indent=2))
         elif args.command == "gateway-token":
@@ -215,7 +221,7 @@ def main():
                 print(json.dumps(report,indent=2))
                 print("Authorizes a real production deployment of the exact commit, missing-only live secrets and DNS, and any enrolled live Stripe webhook. Existing site visitors may be affected. Domain purchase requires separate price-specific approval. Provider hosting/build charges may apply.")
                 expected = f"LAUNCH {project.launch.hostname} {project.launch.commit}"
-                return input(f"Type {expected} to approve: ") == expected
+                return owner_input(f"Type {expected} to approve: ") == expected
             print(json.dumps(ProductionLaunch(project,vault).approve(approve_launch),indent=2))
         elif args.command == "enroll-registrar":
             if not project.domain or args.provider not in project.domain.registrars:
@@ -243,7 +249,7 @@ def main():
                     print("Review Cloudflare Registrar terms first. Default payment method and registrant are used; auto-renew is disabled. Cloudflare cannot atomically pin the price: the charge could differ from this rechecked quote.")
                     print("https://www.cloudflare.com/domain-registration-agreement/")
                 expected = f"APPROVE {quote['mode']} {args.registrar} {args.domain} {quote['registration_cents']}"
-                return input(f"Type {expected} to accept these terms and authorize the purchase: ") == expected
+                return owner_input(f"Type {expected} to accept these terms and authorize the purchase: ") == expected
             print(json.dumps(DomainWorkflow(project, vault).approve(args.registrar, args.domain, confirm), indent=2))
         elif args.command == "enroll-mcp-token":
             if not any(s.provider == args.provider for s in project.downstreams):
@@ -275,8 +281,9 @@ def main():
                 raise PolicyError("No Cloudflare integration registered")
             if args.provider == "cloudflare_pages" and not project.pages_project:
                 raise PolicyError("No Cloudflare Pages integration registered")
-            vault._write(project.slug, "provider", f"{args.provider.upper()}_TOKEN",
-                         prompt_secret(f"{args.provider} management token: "), replace=True)
+            token = prompt_secret(f"{args.provider} management token: ")
+            validate_bearer_token(token)
+            vault._write(project.slug, "provider", f"{args.provider.upper()}_TOKEN", token, replace=True)
             print("Provider credential stored.")
         elif args.command == "recover-generated-value":
             project.assert_write(args.environment)
@@ -294,9 +301,16 @@ def main():
             print("Canonical value recovered without remote writes.")
         elif args.command == "enroll-value":
             valid_env(args.environment)
-            if not any(v.name == args.name and v.source == "vault" for v in project.for_environment(args.environment)):
+            variable = next((v for v in project.for_environment(args.environment)
+                             if v.name == args.name and v.source == "vault"), None)
+            if variable is None:
                 raise PolicyError("Value not declared as vault-sourced in this environment")
-            vault._write(project.slug, args.environment, args.name, prompt_secret("Value: "), replace=True)
+            if vault.exists(project.slug, args.environment, args.name):
+                if owner_input(f"Replace existing local value for {args.name} in {args.environment}? Type the project slug: ") != project.slug:
+                    raise PolicyError("Owner confirmation required")
+            value = prompt_secret("Value: ")
+            validate_runtime_value(variable, value, production_launch=(args.environment == "production"))
+            vault._write(project.slug, args.environment, args.name, value, replace=True)
             print("Credential stored.")
         elif args.command == "serve":
             build_server(project, vault).run(transport="stdio")

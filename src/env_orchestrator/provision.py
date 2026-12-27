@@ -3,7 +3,7 @@ from contextlib import closing
 from dataclasses import replace
 import httpx
 from .policy import Project, PROJECT_ID, PolicyError
-from .providers import ProviderError
+from .providers import ProviderError, validate_bearer_token
 from .vault import Vault
 
 
@@ -11,6 +11,7 @@ class VercelProjects:
     def __init__(self, project: Project, token: str, *, transport=None):
         if not project.provision_name or not project.team_id or project.project_id:
             raise PolicyError("Project creation is not enrolled")
+        validate_bearer_token(token)
         self.project = project
         self.client = httpx.Client(base_url="https://api.vercel.com",
             headers={"Authorization": f"Bearer {token}"}, timeout=20,
@@ -99,7 +100,7 @@ def provision(project, vault, adapter):
         # A persistent claim prevents two concurrent MCP requests from issuing POST.
         with closing(vault._connect()) as db, db:
             cursor = db.execute("""INSERT INTO provisions VALUES (?,?,?,'claimed',NULL)
-                       ON CONFLICT(project) DO NOTHING""",
+                       ON CONFLICT DO NOTHING""",
                        (project.slug, project.team_id, project.provision_name))
             claimed = bool(cursor.rowcount)
         if not claimed:

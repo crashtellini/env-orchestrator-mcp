@@ -319,9 +319,9 @@ class ProductionLaunch:
                 adapter.close()
         else:
             raise ProviderError("Production variable lacks a canonical source")
-        validate_runtime_value(var,value,production_launch=True)
         if not isinstance(value,str) or not value.strip() or len(value)>65536 or "\x00" in value:
             raise ProviderError("Invalid canonical production value")
+        validate_runtime_value(var,value,production_launch=True)
         # First source wins across workers and reruns. Do not use preview vault coordinates.
         self.vault._write(p.slug,VALUE_ENV,var.name,value)
         value=self.vault._read(p.slug,VALUE_ENV,var.name)
@@ -345,6 +345,7 @@ class ProductionLaunch:
                 raise ProviderError("Production variable is blocked; no overwrite or retry")
             value=self._resolve(ctx,var)
             op="env:"+var.name
+            ctx.assert_approved()
             if not self.vault.claim(host.scope,op,p.slug):
                 raise ProviderError("Production variable already claimed")
             try:
@@ -352,7 +353,7 @@ class ProductionLaunch:
                 if host.inventory().get(var.name)!=var.classification:
                     raise ProviderError("Production variable presence not verified")
                 self.vault.finish(host.scope,op,"created")
-            except ProviderError:
+            except (ProviderError, PolicyError):
                 self.vault.finish(host.scope,op,"uncertain")
                 raise ProviderError("Production write outcome uncertain; inspect provider") from None
         states=self._inventory(host)

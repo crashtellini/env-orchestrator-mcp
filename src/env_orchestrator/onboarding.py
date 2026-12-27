@@ -11,6 +11,8 @@ from .vault import check_private_file
 
 
 def draft(root: Path, slug: str, project_id: str | None = None, team_id: str | None = None, *, destination="vercel", pages_account=None, pages_project=None):
+    if destination not in {"vercel", "cloudflare_pages"}:
+        raise PolicyError("Unsupported draft destination")
     root = root.resolve(strict=True)
     origins = git(root, "config", "--local", "--get-all", "remote.origin.url").splitlines()
     repo = github_repo(origins[0]) if len(origins) == 1 else None

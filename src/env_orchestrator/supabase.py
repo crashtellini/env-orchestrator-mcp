@@ -1,10 +1,12 @@
 """Supabase credential source. Discover metadata, reveal only one selected key."""
 import httpx
 from .policy import Project, Variable, SUPABASE_SOURCES, KEY_ID
-from .providers import ProviderError
+from .providers import ProviderError, validate_bearer_token
 
 class Supabase:
     def __init__(self, project: Project, token: str | None, *, transport=None):
+        if token:
+            validate_bearer_token(token)
         self.project = project
         self.client = httpx.Client(
             base_url="https://api.supabase.com",

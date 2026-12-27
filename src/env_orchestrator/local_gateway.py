@@ -54,15 +54,17 @@ class LocalAuth:
             return await JSONResponse({"error": "forbidden"}, status_code=403)(scope, receive, send)
         path = scope.get("path", "")
         match = re.fullmatch(r"/mcp/([a-z0-9][a-z0-9-]{0,62})/", path)
-        if (not match or match[1] not in self.slugs or scope.get("raw_path", path.encode()) != path.encode()
+        if (not match or scope.get("raw_path", path.encode()) != path.encode()
                 or scope.get("method") not in {"POST", "GET", "DELETE"}):
             return await JSONResponse({"error": "not found"}, status_code=404)(scope, receive, send)
         auth = all_headers(b"authorization")
-        try:
-            expected = self.vault._read(match[1], "gateway", "ACCESS_TOKEN")
-            allowed = (len(auth) == 1 and hmac.compare_digest(auth[0], ("Bearer " + expected).encode()))
-        except VaultError:
-            allowed = False
+        allowed = False
+        if match[1] in self.slugs and len(auth) == 1:
+            try:
+                expected = self.vault._read(match[1], "gateway", "ACCESS_TOKEN")
+                allowed = hmac.compare_digest(auth[0], ("Bearer " + expected).encode())
+            except VaultError:
+                allowed = False
         if not allowed:
             return await JSONResponse({"error": "unauthorized"}, status_code=401,
                                       headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)

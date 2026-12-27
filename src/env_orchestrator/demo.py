@@ -34,9 +34,10 @@ def run_demo() -> dict:
     def target(request):
         if request.method == "GET":
             return httpx.Response(200, json={"envs": target_rows})
-        for row in json.loads(request.content):
+        body = json.loads(request.content)
+        for row in body:
             target_rows.append({"key": row["key"], "target": row["target"]})
-        return httpx.Response(200, json={"created": len(target_rows)})
+        return httpx.Response(200, json={"created": [{"key": row["key"]} for row in body]})
     def source(request):
         if request.url.path.endswith("/api-keys"):
             return httpx.Response(200, json=[{"id": "demo-public", "type": "publishable"}])

@@ -2,12 +2,13 @@
 import httpx
 from .policy import Project, Variable
 
-from .providers import ObservedVariable, ProviderError, validate_runtime_value
+from .providers import ObservedVariable, ProviderError, validate_runtime_value, validate_bearer_token
 
 class Vercel:
     def __init__(self, project: Project, token: str, *, transport=None):
         if not project.project_id:
             raise ProviderError("Vercel project ID must be bound before environment access")
+        validate_bearer_token(token)
         self.project = project
         self.client = httpx.Client(
             base_url="https://api.vercel.com", headers={"Authorization": f"Bearer {token}"},
@@ -63,3 +64,8 @@ class Vercel:
             "type": kind, "visibility": visibility, "target": [environment]}])
         if data.get("failed") or data.get("error"):
             raise ProviderError("Vercel reported a failed creation; response withheld")
+        created = data.get("created")
+        if created is not None:
+            entries = created if isinstance(created, list) else [created] if isinstance(created, dict) else None
+            if not entries or not any(isinstance(e, dict) and e.get("key") == variable.name for e in entries):
+                raise ProviderError("Vercel creation receipt did not confirm variable")

@@ -34,7 +34,7 @@ class CrossPlatformTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name, "repo")
+        self.root = Path(self.tmp.name, "repo").resolve()
         self.root.mkdir()
         self.git("init", "-q")
         self.git("remote", "add", "origin", "https://github.com/example/demo.git")

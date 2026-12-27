@@ -77,10 +77,14 @@ def snapshot(vault):
             project = effective_variables(project, vault)
             providers = {"vercel": bool(project.project_id or project.provision_name), "supabase": bool(project.supabase_refs),
                          "github": bool(project.github_environments or project.deploy_branch), "cloudflare": bool(project.cloudflare_workers), "cloudflare_pages": bool(project.pages_project), "supabase_edge": project.supabase_edge_write}
+            creds = {k: vault.exists(project.slug, "provider", k.upper()+"_TOKEN") for k,v in providers.items() if v}
+            if project.infisical_project:
+                creds["infisical"] = all(vault.exists(project.slug, "provider", key)
+                                         for key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET"))
             projects.append({"project": project.slug, "repository": project.repository,
                 "provisioning": provisioning_status(project, vault), "auto_create": sorted(project.auto_create),
                 "deploy_branch": project.deploy_branch,
-                "credentials": {k: vault.exists(project.slug, "provider", k.upper()+"_TOKEN") for k,v in providers.items() if v},
+                "credentials": creds,
                 "variables": [{"name": v.name, "source": v.source, "environments": sorted(v.environments),
                                "destinations": sorted(v.destinations),
                                "present": [e for e in sorted(v.environments) if vault.exists(project.slug,e,v.name)]}
@@ -96,33 +100,50 @@ def snapshot(vault):
 def create_dashboard(vault, port=0, token=None):
     token = token or secrets.token_urlsafe(32)
     class Handler(BaseHTTPRequestHandler):
+        server_version = ""
+        sys_version = ""
+
+        def setup(self):
+            super().setup()
+            self.request.settimeout(10)
+
         def log_message(self, *_):
             pass
-        def do_GET(self):
-            host = f"127.0.0.1:{self.server.server_port}"
-            if self.headers.get("Host") != host or self.headers.get("Origin") not in (None, "http://"+host):
-                self.send_error(403)
-                return
-            if self.path == "/api/status":
-                if not hmac.compare_digest(self.headers.get("Authorization","").encode(), ("Bearer "+token).encode()):
-                    self.send_error(401)
-                    return
-                content_type, body = "application/json", json.dumps(snapshot(vault))
-            elif self.path in ASSETS:
-                content_type, body = ASSETS[self.path]
-            else:
-                self.send_error(404)
-                return
-            data = body.encode()
-            self.send_response(200)
+
+        def _send(self, status, content_type, body, extra_headers=None):
+            data = body.encode() if isinstance(body, str) else body
+            self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
+
+        def do_GET(self):
+            host = f"127.0.0.1:{self.server.server_port}"
+            hosts = self.headers.get_all("Host") or []
+            origins = self.headers.get_all("Origin") or []
+            forwarded = any(self.headers.get_all(h) for h in ("Forwarded", "X-Forwarded-Host", "X-Forwarded-For", "X-Forwarded-Proto"))
+            if hosts != [host] or len(origins) > 1 or (origins and origins[0] != "http://" + host) or forwarded:
+                self._send(403, "application/json", '{"error":"forbidden"}')
+                return
+            if self.path == "/api/status":
+                auth = self.headers.get_all("Authorization") or []
+                if len(auth) != 1 or not hmac.compare_digest(auth[0].encode(), ("Bearer " + token).encode()):
+                    self._send(401, "application/json", '{"error":"unauthorized"}', {"WWW-Authenticate": "Bearer"})
+                    return
+                content_type, body = "application/json", json.dumps(snapshot(vault))
+            elif self.path in ASSETS:
+                content_type, body = ASSETS[self.path]
+            else:
+                self._send(404, "application/json", '{"error":"not found"}')
+                return
+            self._send(200, content_type, body)
     server = ThreadingHTTPServer(("127.0.0.1",port),Handler)
     return server, token
 

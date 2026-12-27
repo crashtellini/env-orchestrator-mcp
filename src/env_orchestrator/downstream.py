@@ -168,7 +168,7 @@ async def tools_for(session):
     for _ in range(8):
         page = await session.list_tools(cursor=cursor)
         for tool in page.tools:
-            if not TOOL.fullmatch(tool.name) or tool.name in tools:
+            if not TOOL.fullmatch(tool.name) or tool.name in tools or len(tools) >= 500:
                 raise ValueError("Invalid downstream catalog")
             tools[tool.name] = tool
         cursor = page.nextCursor
@@ -255,11 +255,12 @@ class Gateway:
                 adapter = (self.webhook_factory(self.project, self.vault, token) if self.webhook_factory
                            else StripeWebhook(self.project, self.vault, token))
                 try:
-                    url = adapter.preflight(action, args)
-                    if not self.vault.claim(scope, name, self.project.slug):
-                        return {"state": "owner_review_required"}
-                    claimed = True
-                    receipt, secret = adapter.create(action, args, url)
+                    async with asyncio.timeout(60):
+                        url = await asyncio.to_thread(adapter.preflight, action, args)
+                        if not self.vault.claim(scope, name, self.project.slug):
+                            return {"state": "owner_review_required"}
+                        claimed = True
+                        receipt, secret = await asyncio.to_thread(adapter.create, action, args, url)
                     self.vault.complete_downstream(self.project.slug, scope, name, receipt,
                                                    action.export, export_value=secret)
                     return {"state": "complete", "receipt_recorded": True, "export": action.export}
@@ -293,9 +294,13 @@ class Gateway:
             async with asyncio.timeout(60), self.session_factory(endpoint(self.project, spec), token) as session:
                 catalog = await tools_for(session)
                 schema = catalog[tool].inputSchema
-                # Empty registry cannot fetch external schemas.
-                Draft202012Validator.check_schema(schema)
-                Draft202012Validator(schema, registry=Registry()).validate(arguments)
+                if len(json.dumps(schema)) > 65536:
+                    raise ValueError("Downstream tool schema too large")
+                def _validate_schema():
+                    # Empty registry cannot fetch external schemas.
+                    Draft202012Validator.check_schema(schema)
+                    Draft202012Validator(schema, registry=Registry()).validate(arguments)
+                await asyncio.to_thread(_validate_schema)
                 if writing:
                     # Claim immediately before dispatch. Never replay a possibly
                     # successful remote mutation, even after crash/cancellation.
@@ -313,14 +318,20 @@ class Gateway:
                 if action.kind == "product" and obj.get("name") != args["name"]:
                     raise ValueError("Unexpected product")
                 if action.kind == "price" and (obj.get("product") != arguments["parameters"]["product"]
-                        or obj.get("currency") != args["currency"] or obj.get("unit_amount") != args["unit_amount"]):
+                        or obj.get("currency") != args["currency"]
+                        or type(obj.get("unit_amount")) is not int
+                        or obj.get("unit_amount") != args["unit_amount"]):
                     raise ValueError("Unexpected price")
                 self.vault.complete_downstream(self.project.slug, scope, name, value, action.export)
                 return {"state": "complete", "receipt_recorded": True, "export": action.export}
         except Exception:
             if claimed:
-                self.vault.finish(scope, name, "uncertain")
+                self.vault.finish(scope, name, "uncertain", project=self.project.slug)
             return {"state": "owner_review_required" if claimed else "unavailable"}
+        except BaseException:
+            if claimed:
+                self.vault.finish(scope, name, "uncertain", project=self.project.slug)
+            raise
 
     async def workflow(self, provider):
         spec = self.spec(provider)
