@@ -18,6 +18,7 @@ from .pilot import prepare_pilot, bulk_import, local_readiness
 from .providers import reject_live_stripe, ProviderError, validate_runtime_value, validate_bearer_token
 from .registrar import DomainWorkflow, credential_names, validate_credentials
 from .launch import ProductionLaunch, credential_spec, validate_launch_credential, VALUE_ENV, CREDENTIAL_ENV
+from .oauth import connect_provider
 
 def prompt_secret(label: str) -> str:
     if not sys.stdin.isatty():
@@ -104,6 +105,13 @@ def main():
     launch_credential.add_argument("project")
     launch_credential.add_argument("name", choices=["CLOUDFLARE_DNS_TOKEN","PORKBUN_DNS_KEYS","STRIPE_LIVE_TOKEN",
         "LAUNCH_INFISICAL_CLIENT_ID","LAUNCH_INFISICAL_CLIENT_SECRET"])
+    connect = sub.add_parser("connect", help="Sign in to a provider in your browser via OAuth 2.1 (PKCE/DCR) or Device Flow")
+    connect.add_argument("project")
+    connect.add_argument("--provider", choices=sorted(set(PROFILES) | {"cloudflare_pages"}), required=True)
+    connect.add_argument("--target", choices=["downstream", "provider"], default="downstream")
+    connect.add_argument("--client-id")
+    connect.add_argument("--scope")
+    connect.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "draft":
@@ -251,6 +259,19 @@ def main():
                 expected = f"APPROVE {quote['mode']} {args.registrar} {args.domain} {quote['registration_cents']}"
                 return owner_input(f"Type {expected} to accept these terms and authorize the purchase: ") == expected
             print(json.dumps(DomainWorkflow(project, vault).approve(args.registrar, args.domain, confirm), indent=2))
+        elif args.command == "connect":
+            if not sys.stdin.isatty():
+                raise VaultError("Browser OAuth sign-in requires a local interactive terminal")
+            result = connect_provider(
+                project, vault, args.provider,
+                target=args.target,
+                client_id=args.client_id,
+                scopes=args.scope,
+                open_browser=not args.no_browser,
+                on_url=lambda url: print(f"Open to authorize {args.provider}: {url}", file=sys.stderr, flush=True),
+                on_device_code=lambda uri, code: print(f"Open {uri} and enter code: {code}", file=sys.stderr, flush=True),
+            )
+            print(json.dumps(result, indent=2))
         elif args.command == "enroll-mcp-token":
             if not any(s.provider == args.provider for s in project.downstreams):
                 raise PolicyError("Downstream provider not enrolled")

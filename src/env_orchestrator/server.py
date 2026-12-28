@@ -18,6 +18,7 @@ from .reconcile import effective_variables, select_variables, blocked_variables
 from .pilot import local_readiness
 from .registrar import DomainWorkflow
 from .launch import ProductionLaunch
+from .oauth import refresh_if_needed
 
 def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None, webhook_factory=None, registrar_transport=None, launch_transports=None, launch_health_probe=None) -> FastMCP:
     options = {}
@@ -46,10 +47,13 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
         if destination == "supabase_edge":
             return SupabaseEdgeSecrets(target, vault, environment, vault._read(project.slug, "provider", "SUPABASE_EDGE_TOKEN"))
         if destination == "github":
+            refresh_if_needed(vault, project.slug, "provider", "GITHUB_TOKEN")
             return GitHubSecrets(target, vault, environment, vault._read(project.slug, "provider", "GITHUB_TOKEN"))
         if destination == "cloudflare":
+            refresh_if_needed(vault, project.slug, "provider", "CLOUDFLARE_TOKEN")
             return CloudflareWorkers(target, vault, environment, vault._read(project.slug, "provider", "CLOUDFLARE_TOKEN"))
         if destination == "cloudflare_pages":
+            refresh_if_needed(vault, project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN")
             return CloudflarePages(target, vault, environment, vault._read(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"))
         raise PolicyError("Unknown destination")
     def execute(fn, environment: str, destination: str = "vercel", selected=None):
