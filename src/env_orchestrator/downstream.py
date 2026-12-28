@@ -213,7 +213,7 @@ class Gateway:
     def status(self):
         return {"project": self.project.slug, "providers": [
             {"provider": s.provider, "environment": s.environment,
-             "credential_enrolled": self.vault.exists(self.project.slug, "downstream", s.provider),
+             "credential_enrolled": self.vault.exists_or_global(self.project.slug, "downstream", s.provider),
              "actions": [{"name": a.name, "operation": a.operation, "export": a.export,
                           "state": (self.vault.operation(self.scope(s), a.name) or ("pending",))[0]}
                          for a in s.actions]} for s in self.project.downstreams]}
@@ -224,9 +224,10 @@ class Gateway:
             return {"state": "blocked"}
         try:
             from .oauth import is_oauth_token, refresh_if_needed
-            await asyncio.to_thread(refresh_if_needed, self.vault, self.project.slug, "downstream", provider)
-            token = self.vault._read(self.project.slug, "downstream", provider)
-            validate_token(provider, token, oauth=is_oauth_token(self.vault, self.project.slug, "downstream", provider))
+            scope_proj = self.project.slug if self.vault.exists(self.project.slug, "downstream", provider) else "_global"
+            await asyncio.to_thread(refresh_if_needed, self.vault, scope_proj, "downstream", provider)
+            token = self.vault._read(scope_proj, "downstream", provider)
+            validate_token(provider, token, oauth=is_oauth_token(self.vault, scope_proj, "downstream", provider))
             async with asyncio.timeout(60), self.session_factory(endpoint(self.project, spec), token) as session:
                 catalog = await tools_for(session)
                 # Expose only matches with static known operation names, not arbitrary
@@ -251,9 +252,10 @@ class Gateway:
         claimed = False
         try:
             from .oauth import is_oauth_token, refresh_if_needed
-            await asyncio.to_thread(refresh_if_needed, self.vault, self.project.slug, "downstream", provider)
-            token = self.vault._read(self.project.slug, "downstream", provider)
-            validate_token(provider, token, oauth=is_oauth_token(self.vault, self.project.slug, "downstream", provider))
+            scope_proj = self.project.slug if self.vault.exists(self.project.slug, "downstream", provider) else "_global"
+            await asyncio.to_thread(refresh_if_needed, self.vault, scope_proj, "downstream", provider)
+            token = self.vault._read(scope_proj, "downstream", provider)
+            validate_token(provider, token, oauth=is_oauth_token(self.vault, scope_proj, "downstream", provider))
             args = json.loads(action.args_json)
             if action.operation == "create_webhook":
                 self.project.assert_write("preview")

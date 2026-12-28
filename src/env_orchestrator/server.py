@@ -43,18 +43,21 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
         if destination == "vercel":
             if provider_factory is not None:
                 return provider_factory()
-            return Vercel(target, vault._read(project.slug, "provider", "VERCEL_TOKEN"))
+            return Vercel(target, vault.read_or_global(project.slug, "provider", "VERCEL_TOKEN"))
         if destination == "supabase_edge":
-            return SupabaseEdgeSecrets(target, vault, environment, vault._read(project.slug, "provider", "SUPABASE_EDGE_TOKEN"))
+            return SupabaseEdgeSecrets(target, vault, environment, vault.read_or_global(project.slug, "provider", "SUPABASE_EDGE_TOKEN"))
         if destination == "github":
-            refresh_if_needed(vault, project.slug, "provider", "GITHUB_TOKEN")
-            return GitHubSecrets(target, vault, environment, vault._read(project.slug, "provider", "GITHUB_TOKEN"))
+            scope_proj = project.slug if vault.exists(project.slug, "provider", "GITHUB_TOKEN") else "_global"
+            refresh_if_needed(vault, scope_proj, "provider", "GITHUB_TOKEN")
+            return GitHubSecrets(target, vault, environment, vault.read_or_global(project.slug, "provider", "GITHUB_TOKEN"))
         if destination == "cloudflare":
-            refresh_if_needed(vault, project.slug, "provider", "CLOUDFLARE_TOKEN")
-            return CloudflareWorkers(target, vault, environment, vault._read(project.slug, "provider", "CLOUDFLARE_TOKEN"))
+            scope_proj = project.slug if vault.exists(project.slug, "provider", "CLOUDFLARE_TOKEN") else "_global"
+            refresh_if_needed(vault, scope_proj, "provider", "CLOUDFLARE_TOKEN")
+            return CloudflareWorkers(target, vault, environment, vault.read_or_global(project.slug, "provider", "CLOUDFLARE_TOKEN"))
         if destination == "cloudflare_pages":
-            refresh_if_needed(vault, project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN")
-            return CloudflarePages(target, vault, environment, vault._read(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"))
+            scope_proj = project.slug if vault.exists(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN") else "_global"
+            refresh_if_needed(vault, scope_proj, "provider", "CLOUDFLARE_PAGES_TOKEN")
+            return CloudflarePages(target, vault, environment, vault.read_or_global(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"))
         raise PolicyError("Unknown destination")
     def execute(fn, environment: str, destination: str = "vercel", selected=None):
         instance = None
@@ -240,18 +243,18 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
                 "domain_registration": domains.enrollment(),
                 "production_launch": production.enrollment(),
                 "discovery_enrolled": bool(project.repository_root),
-                "provider_enrolled": vault.exists(project.slug, "provider", "VERCEL_TOKEN"),
-                "supabase_enrolled": vault.exists(project.slug, "provider", "SUPABASE_TOKEN"),
+                "provider_enrolled": vault.exists_or_global(project.slug, "provider", "VERCEL_TOKEN"),
+                "supabase_enrolled": vault.exists_or_global(project.slug, "provider", "SUPABASE_TOKEN"),
                 "supabase_environments": sorted(dict(project.supabase_refs)),
-                "supabase_edge_enrolled": project.supabase_edge_write and vault.exists(project.slug, "provider", "SUPABASE_EDGE_TOKEN"),
+                "supabase_edge_enrolled": project.supabase_edge_write and vault.exists_or_global(project.slug, "provider", "SUPABASE_EDGE_TOKEN"),
                 "github_environments": dict(project.github_environments),
-                "github_enrolled": vault.exists(project.slug, "provider", "GITHUB_TOKEN"),
+                "github_enrolled": vault.exists_or_global(project.slug, "provider", "GITHUB_TOKEN"),
                 "cloudflare_workers": dict(project.cloudflare_workers),
-                "cloudflare_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_TOKEN"),
+                "cloudflare_enrolled": vault.exists_or_global(project.slug, "provider", "CLOUDFLARE_TOKEN"),
                 "deployment_branch": project.deploy_branch,
                 "deployment_provider": ("cloudflare_pages" if project.pages_deploy else "vercel") if project.deploy_branch else None,
                 "cloudflare_pages_project": project.pages_project,
-                "cloudflare_pages_enrolled": vault.exists(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"),
+                "cloudflare_pages_enrolled": vault.exists_or_global(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"),
                 "infisical_enrolled": bool(project.infisical_project) and all(
                     vault.exists(project.slug, "provider", key)
                     for key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET")),

@@ -1,35 +1,65 @@
-"""Authenticated loopback-only management inventory; no secret reads or writes."""
+"""Authenticated loopback-only management dashboard; never exposes secret values."""
 import hmac
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import re
 import secrets
+import threading
+from .downstream import validate_token
+from .oauth import connect_provider
 from .onboarding import codex_config
-from .policy import load_manifest
+from .policy import PROJECT, PolicyError, load_manifest
+from .providers import ProviderError, validate_bearer_token
 from .provision import provisioning_status
-from .vault import check_private_file
 from .reconcile import effective_variables
+from .registrar import DomainWorkflow, credential_names, validate_credentials, validate_registrant_contact
+from .vault import GLOBAL_PROJECT, VaultError, check_private_file
+
+MAX_POST_BYTES = 32768
+ACTION_PATH = re.compile(
+    r"^/api/projects/([a-z0-9][a-z0-9-]{0,62})/(credential|oauth/start|domain/quote|domain/approve|domain/contact)$"
+)
+GLOBAL_ACTION_PATH = re.compile(r"^/api/global/(credential|contact)$")
+GLOBAL_CREDENTIAL_SLOTS = {
+    "cloudflare_registrar": ("registrar", "CLOUDFLARE_REGISTRAR_TOKEN"),
+    "porkbun_registrar": ("registrar", "PORKBUN_KEYS"),
+    "cloudflare_pages": ("provider", "CLOUDFLARE_PAGES_TOKEN"),
+    "cloudflare": ("provider", "CLOUDFLARE_TOKEN"),
+    "vercel": ("provider", "VERCEL_TOKEN"),
+    "github": ("provider", "GITHUB_TOKEN"),
+    "supabase": ("provider", "SUPABASE_TOKEN"),
+    "supabase_edge": ("provider", "SUPABASE_EDGE_TOKEN"),
+}
 
 ASSETS = {
     "/": ("text/html; charset=utf-8", """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Env Orchestrator</title><link rel="stylesheet" href="/style.css"></head>
-<body><main><header><div><p class="eyebrow">LOCAL MCP</p><h1>Env Orchestrator</h1><p>Project inventory, credential enrollment and operation receipts.</p></div>
+<body><main><header><div><p class="eyebrow">LOCAL MCP</p><h1>Env Orchestrator</h1><p>Project inventory, browser OAuth connect, credential enrollment and domain approvals.</p></div>
 <button id="refresh">Refresh</button></header><section id="summary" class="summary" aria-live="polite"></section>
-<p id="notice" role="status"></p><section id="projects"></section><footer>Local inventory only. Remote state is verified through the MCP planning tools.</footer>
+<p id="notice" role="status"></p><section id="projects"></section><footer>Local loopback only. Secrets flow directly into the encrypted Keychain-backed vault and are never returned to agents or the browser.</footer>
 </main><script src="/app.js" defer></script></body></html>"""),
     "/style.css": ("text/css; charset=utf-8", """
-:root{color-scheme:dark;--background:#0b111a;--panel:#111b27;--line:#27374a;--text:#eef4fa;--muted:#98adc1;--accent:#67e0bb}
+:root{color-scheme:dark;--background:#0b111a;--panel:#111b27;--line:#27374a;--text:#eef4fa;--muted:#98adc1;--accent:#67e0bb;--warn:#ffd48c}
 *{box-sizing:border-box}body{margin:0;background:var(--background);color:var(--text);font:15px/1.5 system-ui,sans-serif}
 main{max-width:1140px;margin:auto;padding:48px 24px}header{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:30px}
 h1{font-size:clamp(28px,4vw,44px);letter-spacing:-.045em;margin:0}h2{margin:0;font-size:22px}h3{font-size:15px;margin:20px 0 10px}
 p{margin:6px 0;color:var(--muted)}.eyebrow{font-size:11px;letter-spacing:.17em;font-weight:700;color:var(--accent)}
-button{border:1px solid var(--line);background:#193044;color:var(--text);padding:10px 15px;border-radius:9px;font:inherit;cursor:pointer}
-button:hover,button:focus-visible{border-color:var(--accent)}.summary{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:16px}
+button{border:1px solid var(--line);background:#193044;color:var(--text);padding:8px 14px;border-radius:9px;font:inherit;font-size:13px;cursor:pointer}
+button:hover,button:focus-visible{border-color:var(--accent)}button:disabled{opacity:.55;cursor:not-allowed}
+button.primary{background:#17473c;border-color:#2b7a67;color:#eafff8}
+input,select{border:1px solid var(--line);background:#0b131e;color:var(--text);padding:8px 10px;border-radius:8px;font:inherit;font-size:13px}
+input:focus,select:focus{outline:none;border-color:var(--accent)}
+.summary{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:16px}
 .metric,article{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}.metric strong{display:block;font-size:30px;color:var(--accent);letter-spacing:-.04em}
 article{margin-bottom:16px}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:8px}table{width:100%;border-collapse:collapse;font-size:13px;text-align:left}
 td,th{padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}th{color:var(--muted);font-weight:500}tr:last-child td{border-bottom:none}
-.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.chip{background:#203248;border-radius:999px;padding:5px 11px;font-size:12px}.ok{color:var(--accent)}.missing{color:#ffd48c}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.chip{background:#203248;border-radius:999px;padding:5px 11px;font-size:12px}.ok{color:var(--accent)}.missing{color:var(--warn)}
+.panel-box{margin-top:14px;padding:14px;background:#0d1622;border:1px solid var(--line);border-radius:10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+.row input[type=password],.row input[type=text]{min-width:220px;flex:1}
+.status-msg{font-size:13px;color:var(--accent);margin-top:8px}.status-msg.err{color:#ff9b9b}
 pre{overflow:auto;background:#0b131e;border:1px solid var(--line);border-radius:8px;padding:12px;font:12px/1.6 ui-monospace,monospace}details{margin-top:14px}summary{cursor:pointer;color:var(--muted)}
 footer{color:var(--muted);font-size:12px;padding:18px 0}#notice{min-height:1.5em}
 @media(max-width:600px){main{padding:24px 14px}.summary{grid-template-columns:1fr}.metric,article{padding:16px}header{align-items:flex-start}}
@@ -43,14 +73,265 @@ const el = (tag, text, cls) => {const node=document.createElement(tag); if(text!
 const table = (headers, rows) => {const wrap=el('div',undefined,'tablewrap'), t=el('table'), head=el('thead'), hr=el('tr');
 headers.forEach(h=>hr.append(el('th',h)));head.append(hr);t.append(head);const body=el('tbody');
 rows.forEach(r=>{const tr=el('tr');r.forEach(v=>tr.append(el('td',String(v))));body.append(tr)});t.append(body);wrap.append(t);return wrap;};
+
+async function apiPost(path, payload){
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+    cache: 'no-store',
+    credentials: 'omit',
+  });
+  const data = await r.json().catch(() => ({}));
+  if(!r.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+
+function buildCredentialBox(p){
+  const box = el('div', undefined, 'panel-box');
+  box.append(el('h3', 'Owner Connect & Credentials'));
+  const msg = el('p', '', 'status-msg');
+  if(p.downstreams && p.downstreams.length){
+    const oauthRow = el('div', undefined, 'row');
+    for(const d of p.downstreams){
+      const btn = el('button', (d.credential_enrolled ? 'Reconnect ' : 'Connect ') + d.provider + ' (Browser OAuth)', d.credential_enrolled ? '' : 'primary');
+      btn.addEventListener('click', async () => {
+        btn.disabled = true; msg.className = 'status-msg'; msg.textContent = 'Starting browser OAuth for ' + d.provider + '...';
+        try{
+          const res = await apiPost('/api/projects/' + p.project + '/oauth/start', {provider: d.provider, target: 'downstream'});
+          if(res.opened_in_browser){
+            msg.textContent = 'Opened ' + d.provider + ' in your system browser. Approve there — this page will refresh automatically.';
+            let tries = 0;
+            const poll = setInterval(async () => {
+              tries += 1;
+              await load();
+              if(tries >= 30) clearInterval(poll);
+            }, 3000);
+          } else if(res.auth_url){
+            window.open(res.auth_url, '_blank', 'noopener');
+            msg.textContent = 'Approve in the opened ' + d.provider + ' tab, then click Refresh.';
+          } else {
+            msg.textContent = 'Connected ' + d.provider + '.';
+            await load();
+          }
+        }catch(e){
+          msg.className = 'status-msg err'; msg.textContent = e.message || 'OAuth connect failed';
+        }finally{ btn.disabled = false; }
+      });
+      oauthRow.append(btn);
+    }
+    box.append(oauthRow);
+  }
+  const targets = [];
+  for(const k of Object.keys(p.credentials || {})){
+    if(k !== 'infisical') targets.push({kind: 'provider', provider: k, label: k + ' (provider token)'});
+  }
+  if(p.domain && p.domain.registrars){
+    for(const r of p.domain.registrars){
+      targets.push({kind: 'registrar', provider: r, label: r + ' (registrar credential)'});
+    }
+  }
+  if(targets.length){
+    const row = el('div', undefined, 'row');
+    const sel = document.createElement('select');
+    for(const t of targets){
+      const opt = document.createElement('option');
+      opt.value = t.kind + ':' + t.provider;
+      opt.textContent = t.label;
+      sel.append(opt);
+    }
+    const input1 = document.createElement('input');
+    input1.type = 'password'; input1.placeholder = 'Paste API token (stored in Keychain vault)'; input1.autocomplete = 'off';
+    const input2 = document.createElement('input');
+    input2.type = 'password'; input2.placeholder = 'Porkbun secret API key'; input2.autocomplete = 'off'; input2.style.display = 'none';
+    const syncInputs = () => {
+      const isPb = sel.value === 'registrar:porkbun';
+      input1.placeholder = isPb ? 'Porkbun API key (pk1_...)' : 'Paste API token (stored in Keychain vault)';
+      input2.style.display = isPb ? '' : 'none';
+    };
+    sel.addEventListener('change', syncInputs);
+    syncInputs();
+    const save = el('button', 'Save Credential', 'primary');
+    save.addEventListener('click', async () => {
+      const [kind, provider] = sel.value.split(':');
+      const value = sel.value === 'registrar:porkbun' ? {api: input1.value.trim(), secret: input2.value.trim()} : input1.value.trim();
+      save.disabled = true; msg.className = 'status-msg'; msg.textContent = 'Encrypting and storing...';
+      try{
+        await apiPost('/api/projects/' + p.project + '/credential', {kind, provider, value});
+        input1.value = ''; input2.value = '';
+        msg.textContent = 'Stored ' + provider + ' credential in local encrypted vault.';
+        await load();
+      }catch(e){
+        msg.className = 'status-msg err'; msg.textContent = e.message || 'Unable to store credential';
+      }finally{ save.disabled = false; }
+    });
+    row.append(sel, input1, input2, save);
+    box.append(row);
+  }
+  box.append(msg);
+  return box;
+}
+
+function buildDomainBox(p){
+  const box = el('div', undefined, 'panel-box');
+  const d = p.domain;
+  box.append(el('h3', 'Domain Registration (' + d.mode + ')'));
+  box.append(el('p', 'Candidates: ' + d.candidates.join(', ') + ' · Cap: $' + (d.max_registration_cents/100).toFixed(2) + ' · Contact: ' + (d.registrant_contact_enrolled ? 'saved' : 'not set') + ' · Status: ' + (d.registration ? d.registration.state : 'not_attempted')));
+  const msg = el('p', '', 'status-msg');
+  if(d.cloudflare_account){
+    const linkRow = el('div', undefined, 'row');
+    const bill = document.createElement('a');
+    bill.href = 'https://dash.cloudflare.com/' + d.cloudflare_account + '/billing/payment-info';
+    bill.target = '_blank'; bill.rel = 'noopener'; bill.textContent = 'Verify Cloudflare Billing Card';
+    bill.style.color = 'var(--accent)'; bill.style.fontSize = '13px';
+    linkRow.append(bill);
+    box.append(linkRow);
+  }
+  const contactDetails = el('details');
+  contactDetails.append(el('summary', d.registrant_contact_enrolled ? 'Update ICANN Registrant Contact (encrypted in vault)' : 'Set ICANN Registrant Contact (required for Cloudflare Registrar)'));
+  const fields = [
+    ['name', 'Full name'], ['email', 'Email'], ['phone', 'Phone (+1.5555555555)'],
+    ['street', 'Street address'], ['city', 'City'], ['state', 'State (e.g. CA)'],
+    ['postal_code', 'ZIP / Postal code'], ['country_code', 'Country (US)'],
+  ];
+  const inputs = {};
+  const formGrid = el('div', undefined, 'row');
+  for(const [k, label] of fields){
+    const inp = document.createElement('input');
+    inp.type = 'text'; inp.placeholder = label;
+    if(k === 'country_code') inp.value = 'US';
+    inputs[k] = inp; formGrid.append(inp);
+  }
+  const saveContact = el('button', 'Save Registrant Contact', 'primary');
+  saveContact.addEventListener('click', async () => {
+    saveContact.disabled = true; msg.className = 'status-msg'; msg.textContent = 'Encrypting registrant contact...';
+    try{
+      await apiPost('/api/projects/' + p.project + '/domain/contact', {
+        email: inputs.email.value, phone: inputs.phone.value,
+        postal_info: {
+          name: inputs.name.value,
+          address: {
+            street: inputs.street.value, city: inputs.city.value, state: inputs.state.value,
+            postal_code: inputs.postal_code.value, country_code: inputs.country_code.value.toUpperCase(),
+          },
+        },
+      });
+      msg.textContent = 'Registrant contact encrypted and saved.';
+      await load();
+    }catch(e){
+      msg.className = 'status-msg err'; msg.textContent = e.message || 'Invalid registrant contact';
+    }finally{ saveContact.disabled = false; }
+  });
+  contactDetails.append(formGrid, el('div', undefined, 'row'));
+  contactDetails.lastChild.append(saveContact);
+  box.append(contactDetails);
+  const quotesWrap = el('div');
+  const quoteBtn = el('button', 'Fetch Live Quotes', 'primary');
+  quoteBtn.style.marginTop = '10px';
+  quoteBtn.addEventListener('click', async () => {
+    quoteBtn.disabled = true; msg.className = 'status-msg'; msg.textContent = 'Fetching live registrar quotes...';
+    quotesWrap.replaceChildren();
+    try{
+      const res = await apiPost('/api/projects/' + p.project + '/domain/quote', {});
+      const quotes = res.quotes || [];
+      if(!quotes.length){ msg.textContent = 'No quotes returned.'; return; }
+      for(const q of quotes){
+        const qRow = el('div', undefined, 'row');
+        const price = q.registration_cents ? ('$' + (q.registration_cents/100).toFixed(2) + '/yr (renewal $' + (q.renewal_cents/100).toFixed(2) + ')') : q.state;
+        qRow.append(el('span', q.domain + ' via ' + q.registrar + ' — ' + price, 'chip ' + (q.state === 'eligible' ? 'ok' : 'missing')));
+        if(q.state === 'eligible'){
+          const expected = 'APPROVE ' + q.mode + ' ' + q.registrar + ' ' + q.domain + ' ' + q.registration_cents;
+          const confirmInput = document.createElement('input');
+          confirmInput.type = 'text'; confirmInput.placeholder = expected; confirmInput.style.minWidth = '340px';
+          const approveBtn = el('button', 'Approve Purchase', 'primary');
+          approveBtn.addEventListener('click', async () => {
+            approveBtn.disabled = true; msg.className = 'status-msg'; msg.textContent = 'Recording owner approval...';
+            try{
+              const a = await apiPost('/api/projects/' + p.project + '/domain/approve', {
+                registrar: q.registrar, domain: q.domain, confirm: confirmInput.value.trim(),
+              });
+              msg.textContent = 'Approved ' + a.domain + ' via ' + a.registrar + ' for 10 minutes.';
+              await load();
+            }catch(e){
+              msg.className = 'status-msg err'; msg.textContent = e.message || 'Approval failed';
+            }finally{ approveBtn.disabled = false; }
+          });
+          qRow.append(confirmInput, approveBtn);
+        }
+        quotesWrap.append(qRow);
+      }
+      msg.textContent = 'Live quotes updated.';
+    }catch(e){
+      msg.className = 'status-msg err'; msg.textContent = e.message || 'Failed to fetch quotes';
+    }finally{ quoteBtn.disabled = false; }
+  });
+  box.append(quoteBtn, quotesWrap, msg);
+  return box;
+}
+
+function buildGlobalCard(g){
+  const card = el('article');
+  card.append(el('h2', 'Global Account Profile (Shared Across All Projects)'));
+  card.append(el('p', 'Enroll credentials and ICANN registrant contact once here — every current and future project inherits them automatically.'));
+  const chips = el('div', undefined, 'chips');
+  for(const [k, v] of Object.entries(g.credentials || {})){
+    chips.append(el('span', k + ': ' + (v ? 'enrolled' : 'not set'), 'chip ' + (v ? 'ok' : 'missing')));
+  }
+  chips.append(el('span', 'registrant_contact: ' + (g.registrant_contact ? 'saved' : 'not set'), 'chip ' + (g.registrant_contact ? 'ok' : 'missing')));
+  card.append(chips);
+  const box = el('div', undefined, 'panel-box');
+  const msg = el('p', '', 'status-msg');
+  const row = el('div', undefined, 'row');
+  const sel = document.createElement('select');
+  for(const k of Object.keys(g.credentials || {})){
+    const opt = document.createElement('option');
+    opt.value = k; opt.textContent = k;
+    sel.append(opt);
+  }
+  const inp1 = document.createElement('input');
+  inp1.type = 'password'; inp1.placeholder = 'Paste account API token (stored once in encrypted vault)'; inp1.autocomplete = 'off';
+  const inp2 = document.createElement('input');
+  inp2.type = 'password'; inp2.placeholder = 'Porkbun secret API key'; inp2.autocomplete = 'off'; inp2.style.display = 'none';
+  const sync = () => {
+    const isPb = sel.value === 'porkbun_registrar';
+    inp1.placeholder = isPb ? 'Porkbun API key (pk1_...)' : 'Paste account API token (stored once in encrypted vault)';
+    inp2.style.display = isPb ? '' : 'none';
+  };
+  sel.addEventListener('change', sync); sync();
+  const save = el('button', 'Save Global Credential', 'primary');
+  save.addEventListener('click', async () => {
+    const value = sel.value === 'porkbun_registrar' ? {api: inp1.value.trim(), secret: inp2.value.trim()} : inp1.value.trim();
+    save.disabled = true; msg.className = 'status-msg'; msg.textContent = 'Encrypting...';
+    try{
+      await apiPost('/api/global/credential', {slot: sel.value, value});
+      inp1.value = ''; inp2.value = '';
+      msg.textContent = 'Saved global ' + sel.value + ' credential for all projects.';
+      await load();
+    }catch(e){
+      msg.className = 'status-msg err'; msg.textContent = e.message || 'Unable to save global credential';
+    }finally{ save.disabled = false; }
+  });
+  row.append(sel, inp1, inp2, save);
+  box.append(row, msg);
+  card.append(box);
+  return card;
+}
+
 function render(data){
 const projects=data.projects;$('summary').replaceChildren();$('projects').replaceChildren();
 const metrics=[['Projects',projects.length],['Declared variables',projects.reduce((n,p)=>n+p.variables.length,0)],['Enrolled providers',projects.reduce((n,p)=>n+Object.values(p.credentials).filter(Boolean).length,0)]];
 metrics.forEach(([label,count])=>{let box=el('div',undefined,'metric');box.append(el('strong',String(count)),el('p',label));$('summary').append(box)});
+if(data.global) $('projects').append(buildGlobalCard(data.global));
 for(const p of projects){
 let card=el('article');card.append(el('h2',p.project),el('p',p.repository+' · '+p.provisioning.state));
-const chips=el('div',undefined,'chips');for(const [k,v] of Object.entries(p.credentials)){chips.append(el('span',k+': '+(v?'enrolled':'not enrolled'),'chip '+(v?'ok':'missing')))}card.append(chips);
+const chips=el('div',undefined,'chips');
+for(const [k,v] of Object.entries(p.credentials)){chips.append(el('span',k+': '+(v?'enrolled':'not enrolled'),'chip '+(v?'ok':'missing')))}
+for(const d of (p.downstreams||[])){chips.append(el('span','mcp/'+d.provider+': '+(d.credential_enrolled?'connected':'not connected'),'chip '+(d.credential_enrolled?'ok':'missing')))}
+if(p.domain && p.domain.credentials){for(const [r,v] of Object.entries(p.domain.credentials)){chips.append(el('span','registrar/'+r+': '+(v?'enrolled':'not enrolled'),'chip '+(v?'ok':'missing')))}}
+card.append(chips);
 card.append(el('p','Writable environments: '+(p.auto_create.join(', ')||'none')+' · Preview branch: '+(p.deploy_branch||'not enrolled')));
+card.append(buildCredentialBox(p));
+if(p.domain) card.append(buildDomainBox(p));
 card.append(el('h3','Variables'),table(['Name','Source','Environments','Destinations','Local value'],p.variables.map(v=>[v.name,v.source,v.environments.join(', '),v.destinations.join(', '),v.present.join(', ')||'not enrolled'])));
 const ops=el('details'), os=el('summary','Recent operation receipts');ops.append(os,table(['Operation','State','Receipt','Time'],p.operations.map(o=>[o.operation,o.state,o.receipt||'—',o.timestamp])));card.append(ops);
 const audit=el('details');audit.append(el('summary','Recent audit events'),table(['Time','Environment','Name','Action'],p.audit));card.append(audit);
@@ -66,6 +347,17 @@ $('refresh').addEventListener('click',load);load();
 }
 
 
+def _load_registered_project(vault, slug):
+    if not PROJECT.fullmatch(slug):
+        raise PolicyError("Invalid project")
+    path = vault.state / "projects" / f"{slug}.json"
+    check_private_file(path)
+    project = load_manifest(path)
+    if project.slug != slug:
+        raise PolicyError("Project mismatch")
+    return project
+
+
 def snapshot(vault):
     projects, invalid = [], 0
     for path in sorted((vault.state / "projects").glob("*.json")):
@@ -77,14 +369,28 @@ def snapshot(vault):
             project = effective_variables(project, vault)
             providers = {"vercel": bool(project.project_id or project.provision_name), "supabase": bool(project.supabase_refs),
                          "github": bool(project.github_environments or project.deploy_branch), "cloudflare": bool(project.cloudflare_workers), "cloudflare_pages": bool(project.pages_project), "supabase_edge": project.supabase_edge_write}
-            creds = {k: vault.exists(project.slug, "provider", k.upper()+"_TOKEN") for k,v in providers.items() if v}
+            creds = {k: vault.exists_or_global(project.slug, "provider", k.upper()+"_TOKEN") for k,v in providers.items() if v}
             if project.infisical_project:
                 creds["infisical"] = all(vault.exists(project.slug, "provider", key)
                                          for key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET"))
+            domain_info = None
+            if project.domain:
+                wf = DomainWorkflow(project, vault)
+                domain_info = {
+                    **wf.enrollment(),
+                    "registration": wf.public(vault.domain_registration(project.slug, project.domain.mode)),
+                }
+            downstreams = [
+                {"provider": s.provider, "environment": s.environment,
+                 "credential_enrolled": vault.exists_or_global(project.slug, "downstream", s.provider)}
+                for s in project.downstreams
+            ]
             projects.append({"project": project.slug, "repository": project.repository,
                 "provisioning": provisioning_status(project, vault), "auto_create": sorted(project.auto_create),
                 "deploy_branch": project.deploy_branch,
                 "credentials": creds,
+                "downstreams": downstreams,
+                "domain": domain_info,
                 "variables": [{"name": v.name, "source": v.source, "environments": sorted(v.environments),
                                "destinations": sorted(v.destinations),
                                "present": [e for e in sorted(v.environments) if vault.exists(project.slug,e,v.name)]}
@@ -94,10 +400,88 @@ def snapshot(vault):
                 "audit": vault.recent_audit(project.slug), "codex_config": codex_config(project,vault.state)})
         except (ValueError, OSError, RuntimeError):
             invalid += 1
-    return {"projects": projects, "invalid_count": invalid}
+    global_profile = {
+        "credentials": {slot: vault.exists(GLOBAL_PROJECT, env, key)
+                        for slot, (env, key) in GLOBAL_CREDENTIAL_SLOTS.items()},
+        "registrant_contact": vault.exists(GLOBAL_PROJECT, "registrar", "REGISTRANT_CONTACT"),
+    }
+    return {"projects": projects, "invalid_count": invalid, "global": global_profile}
 
 
-def create_dashboard(vault, port=0, token=None):
+def _store_credential(project, vault, payload):
+    kind = payload.get("kind")
+    provider = payload.get("provider")
+    value = payload.get("value")
+    if kind == "provider":
+        allowed = {
+            "vercel": bool(project.project_id or project.provision_name),
+            "supabase": bool(project.supabase_refs),
+            "supabase_edge": project.supabase_edge_write,
+            "github": bool(project.github_environments or project.deploy_branch or project.launch),
+            "cloudflare": bool(project.cloudflare_workers),
+            "cloudflare_pages": bool(project.pages_project),
+        }
+        if provider not in allowed or not allowed[provider]:
+            raise PolicyError("Provider not enrolled in project policy")
+        validate_bearer_token(value)
+        vault._write(project.slug, "provider", f"{provider.upper()}_TOKEN", value, replace=True)
+        return {"status": "stored", "kind": kind, "provider": provider}
+    if kind == "registrar":
+        if not project.domain or provider not in project.domain.registrars:
+            raise PolicyError("Registrar not enrolled in project policy")
+        if vault.domain_registration(project.slug, project.domain.mode):
+            raise PolicyError("Registration already recorded; credential cannot be changed")
+        raw = json.dumps(value, separators=(",", ":")) if provider == "porkbun" and isinstance(value, dict) else value
+        validate_credentials(project.domain, provider, raw)
+        vault._write(project.slug, "registrar", credential_names(provider)[0], raw, replace=True)
+        return {"status": "stored", "kind": kind, "provider": provider}
+    if kind == "downstream":
+        if not any(s.provider == provider for s in project.downstreams):
+            raise PolicyError("Downstream provider not enrolled in project policy")
+        validate_token(provider, value)
+        vault._write(project.slug, "downstream", provider, value, replace=True)
+        return {"status": "stored", "kind": kind, "provider": provider}
+    raise PolicyError("Unsupported credential kind")
+
+
+def _start_oauth_flow(project, vault, payload, *, oauth_transport=None):
+    provider = payload.get("provider")
+    target = payload.get("target", "downstream")
+    client_id = payload.get("client_id")
+    scopes = payload.get("scopes")
+    ready = threading.Event()
+    box = {}
+
+    def on_url(url):
+        box["auth_url"] = url
+        ready.set()
+
+    def worker():
+        try:
+            box["result"] = connect_provider(
+                project, vault, provider, target=target,
+                client_id=client_id, scopes=scopes,
+                open_browser=(oauth_transport is None),
+                on_url=on_url, transport=oauth_transport,
+            )
+        except (PolicyError, ProviderError, VaultError) as exc:
+            box["error"] = str(exc)
+        finally:
+            ready.set()
+
+    threading.Thread(target=worker, daemon=True).start()
+    ready.wait(timeout=15)
+    if "error" in box:
+        raise PolicyError(box["error"])
+    if "auth_url" in box:
+        return {"status": "authorize", "auth_url": box["auth_url"], "provider": provider,
+                "opened_in_browser": oauth_transport is None}
+    if "result" in box:
+        return box["result"]
+    raise ProviderError("Timed out initializing browser OAuth")
+
+
+def create_dashboard(vault, port=0, token=None, *, registrar_transport=None, oauth_transport=None):
     token = token or secrets.token_urlsafe(32)
     class Handler(BaseHTTPRequestHandler):
         server_version = ""
@@ -105,7 +489,7 @@ def create_dashboard(vault, port=0, token=None):
 
         def setup(self):
             super().setup()
-            self.request.settimeout(10)
+            self.request.settimeout(15)
 
         def log_message(self, *_):
             pass
@@ -124,18 +508,33 @@ def create_dashboard(vault, port=0, token=None):
             self.end_headers()
             self.wfile.write(data)
 
-        def do_GET(self):
+        def _check_headers(self, *, require_origin=False, require_auth=False):
             host = f"127.0.0.1:{self.server.server_port}"
             hosts = self.headers.get_all("Host") or []
             origins = self.headers.get_all("Origin") or []
             forwarded = any(self.headers.get_all(h) for h in ("Forwarded", "X-Forwarded-Host", "X-Forwarded-For", "X-Forwarded-Proto"))
-            if hosts != [host] or len(origins) > 1 or (origins and origins[0] != "http://" + host) or forwarded:
+            if hosts != [host] or len(origins) > 1 or forwarded:
                 self._send(403, "application/json", '{"error":"forbidden"}')
-                return
-            if self.path == "/api/status":
+                return False
+            if require_origin:
+                if origins != ["http://" + host]:
+                    self._send(403, "application/json", '{"error":"forbidden"}')
+                    return False
+            elif origins and origins[0] != "http://" + host:
+                self._send(403, "application/json", '{"error":"forbidden"}')
+                return False
+            if require_auth:
                 auth = self.headers.get_all("Authorization") or []
                 if len(auth) != 1 or not hmac.compare_digest(auth[0].encode(), ("Bearer " + token).encode()):
                     self._send(401, "application/json", '{"error":"unauthorized"}', {"WWW-Authenticate": "Bearer"})
+                    return False
+            return True
+
+        def do_GET(self):
+            if not self._check_headers():
+                return
+            if self.path == "/api/status":
+                if not self._check_headers(require_auth=True):
                     return
                 content_type, body = "application/json", json.dumps(snapshot(vault))
             elif self.path in ASSETS:
@@ -144,6 +543,92 @@ def create_dashboard(vault, port=0, token=None):
                 self._send(404, "application/json", '{"error":"not found"}')
                 return
             self._send(200, content_type, body)
+
+        def do_POST(self):
+            gmatch = GLOBAL_ACTION_PATH.fullmatch(self.path)
+            match = ACTION_PATH.fullmatch(self.path) if not gmatch else None
+            if not gmatch and not match:
+                self._send(501, "application/json", '{"error":"not implemented"}')
+                return
+            if not self._check_headers(require_origin=True, require_auth=True):
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send(400, "application/json", '{"error":"invalid length"}')
+                return
+            if not 0 <= length <= MAX_POST_BYTES:
+                self._send(413, "application/json", '{"error":"payload too large"}')
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if not isinstance(payload, dict):
+                    raise ValueError
+            except (UnicodeError, ValueError):
+                self._send(400, "application/json", '{"error":"invalid json"}')
+                return
+            if gmatch:
+                try:
+                    if gmatch[1] == "credential":
+                        slot = payload.get("slot")
+                        value = payload.get("value")
+                        if slot not in GLOBAL_CREDENTIAL_SLOTS:
+                            raise PolicyError("Unsupported global credential slot")
+                        env, key = GLOBAL_CREDENTIAL_SLOTS[slot]
+                        if slot == "porkbun_registrar":
+                            raw = json.dumps(value, separators=(",", ":")) if isinstance(value, dict) else value
+                            keys = json.loads(raw)
+                            if (not isinstance(keys, dict) or set(keys) != {"api", "secret"}
+                                    or not all(isinstance(keys[k], str) and len(keys[k]) >= 8 for k in ("api", "secret"))):
+                                raise PolicyError("Invalid Porkbun keys")
+                            vault._write(GLOBAL_PROJECT, env, key, raw, replace=True)
+                        else:
+                            validate_bearer_token(value)
+                            vault._write(GLOBAL_PROJECT, env, key, value, replace=True)
+                        result = {"status": "stored", "scope": "global", "slot": slot}
+                    else:
+                        clean = validate_registrant_contact(payload)
+                        vault._write(GLOBAL_PROJECT, "registrar", "REGISTRANT_CONTACT",
+                                     json.dumps(clean, separators=(",", ":")), replace=True)
+                        result = {"status": "stored", "scope": "global", "registrant_contact": True}
+                    self._send(200, "application/json", json.dumps(result))
+                except (PolicyError, ProviderError, VaultError, ValueError, TypeError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}))
+                return
+            slug, action = match[1], match[2]
+            try:
+                project = _load_registered_project(vault, slug)
+                if action == "credential":
+                    result = _store_credential(project, vault, payload)
+                elif action == "oauth/start":
+                    result = _start_oauth_flow(project, vault, payload, oauth_transport=oauth_transport)
+                elif action == "domain/quote":
+                    result = DomainWorkflow(project, vault, registrar_transport).quotes()
+                elif action == "domain/contact":
+                    if not project.domain:
+                        raise PolicyError("Domain policy not enrolled")
+                    clean = validate_registrant_contact(payload)
+                    vault._write(project.slug, "registrar", "REGISTRANT_CONTACT",
+                                 json.dumps(clean, separators=(",", ":")), replace=True)
+                    result = {"status": "stored", "registrant_contact_enrolled": True}
+                elif action == "domain/approve":
+                    registrar = payload.get("registrar")
+                    domain = payload.get("domain")
+                    confirm_text = payload.get("confirm", "")
+                    if not isinstance(registrar, str) or not isinstance(domain, str) or not isinstance(confirm_text, str):
+                        raise PolicyError("Invalid domain approval request")
+                    def confirm(quote):
+                        expected = f"APPROVE {quote['mode']} {registrar} {domain} {quote['registration_cents']}"
+                        return hmac.compare_digest(confirm_text, expected)
+                    result = DomainWorkflow(project, vault, registrar_transport).approve(registrar, domain, confirm)
+                else:
+                    self._send(404, "application/json", '{"error":"not found"}')
+                    return
+                self._send(200, "application/json", json.dumps(result))
+            except (PolicyError, ProviderError, VaultError) as exc:
+                self._send(400, "application/json", json.dumps({"error": str(exc)}))
+            except OSError:
+                self._send(404, "application/json", '{"error":"project not found"}')
     server = ThreadingHTTPServer(("127.0.0.1",port),Handler)
     return server, token
 

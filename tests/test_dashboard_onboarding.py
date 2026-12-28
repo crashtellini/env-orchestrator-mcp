@@ -106,3 +106,60 @@ class DashboardOnboardingTests(unittest.TestCase):
         self.assertNotIn("vercel",pages)
         self.assertEqual(pages["cloudflare_pages"]["allow_preview_config"],False)
         self.assertEqual(pages["variables"][0]["destinations"],["cloudflare_pages"])
+
+    def test_dashboard_owner_actions_and_origin_guard(self):
+        dom = sample()
+        dom["domain"] = {
+            "registrars": ["cloudflare"],
+            "candidates": ["example.com"],
+            "mode": "sandbox",
+            "max_registration_cents": 1500,
+            "max_renewal_cents": 1500,
+            "cloudflare_account": "a" * 32,
+            "purchase_enabled": True,
+        }
+        self.path.write_text(json.dumps(dom))
+        self.path.chmod(0o600)
+
+        def reg_handler(request):
+            if request.url.path.endswith("/domain-check"):
+                return httpx.Response(200, json={
+                    "success": True, "errors": [],
+                    "result": {"domains": [{
+                        "name": "example.com", "registrable": True, "tier": "standard",
+                        "pricing": {"currency": "USD", "registration_cost": "11.17", "renewal_cost": "11.17"},
+                    }]},
+                })
+            return httpx.Response(404)
+
+        server, token = create_dashboard(self.vault, registrar_transport=httpx.MockTransport(reg_handler))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        headers = {"Authorization": "Bearer " + token, "Origin": base}
+        with httpx.Client(base_url=base, trust_env=False) as c:
+            # Missing Origin on POST is forbidden.
+            no_origin = c.post("/api/projects/demo/credential",
+                               headers={"Authorization": "Bearer " + token},
+                               json={"kind": "registrar", "provider": "cloudflare", "value": "cf_reg_tok_12345"})
+            self.assertEqual(no_origin.status_code, 403)
+            # Store registrar credential via dashboard UI.
+            stored = c.post("/api/projects/demo/credential", headers=headers,
+                            json={"kind": "registrar", "provider": "cloudflare", "value": "cf_reg_tok_12345"})
+            self.assertEqual(stored.status_code, 200)
+            self.assertNotIn("cf_reg_tok_12345", stored.text)
+            self.assertEqual(self.vault._read("demo", "registrar", "CLOUDFLARE_REGISTRAR_TOKEN"), "cf_reg_tok_12345")
+            # Fetch live quotes and approve via dashboard UI.
+            quotes = c.post("/api/projects/demo/domain/quote", headers=headers, json={})
+            self.assertEqual(quotes.status_code, 200)
+            self.assertEqual(quotes.json()["quotes"][0]["registration_cents"], 1117)
+            bad_confirm = c.post("/api/projects/demo/domain/approve", headers=headers,
+                                 json={"registrar": "cloudflare", "domain": "example.com", "confirm": "wrong"})
+            self.assertEqual(bad_confirm.status_code, 400)
+            approved = c.post("/api/projects/demo/domain/approve", headers=headers,
+                              json={"registrar": "cloudflare", "domain": "example.com",
+                                    "confirm": "APPROVE sandbox cloudflare example.com 1117"})
+            self.assertEqual(approved.status_code, 200)
+            self.assertEqual(approved.json()["state"], "approved")

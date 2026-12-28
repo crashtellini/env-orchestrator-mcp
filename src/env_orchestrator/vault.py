@@ -13,6 +13,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 class VaultError(RuntimeError):
     pass
 
+GLOBAL_PROJECT = "_global"
+
 def private_dir(path: Path) -> Path:
     path = path.expanduser()
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -112,6 +114,14 @@ class Vault:
                 return db.execute("SELECT 1 FROM secrets WHERE project=? AND environment=? AND name=?", (project,environment,name)).fetchone() is not None
         except sqlite3.Error:
             raise VaultError("Vault database unavailable") from None
+    def exists_or_global(self, project, environment, name) -> bool:
+        return self.exists(project, environment, name) or self.exists(GLOBAL_PROJECT, environment, name)
+
+    def read_or_global(self, project, environment, name) -> str:
+        if self.exists(project, environment, name):
+            return self._read(project, environment, name)
+        return self._read(GLOBAL_PROJECT, environment, name)
+
     def _read(self, project, environment, name) -> str:
         try:
             with closing(self._connect()) as db:

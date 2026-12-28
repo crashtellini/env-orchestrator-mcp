@@ -26,7 +26,7 @@ from .providers import ProviderError, validate_bearer_token
 from .vault import VaultError
 
 OAUTH_ENV = "oauth_meta"
-CALLBACK_TIMEOUT = 180
+CALLBACK_TIMEOUT = 300
 REFRESH_SKEW = 60
 
 TRUSTED_OAUTH_HOSTS = {
@@ -47,6 +47,11 @@ DEFAULT_SCOPES = {
     "cloudflare_pages": "account:read pages:write offline_access",
     "cloudflare": "account:read workers:write workers_scripts:write offline_access",
     "github": "repo",
+}
+
+DEFAULT_DOWNSTREAM_SCOPES = {
+    "stripe": "mcp",
+    "cloudflare": "offline_access user:read account:read page.read page.write registrar-domains.read registrar-domains.admin zone.read zone.write",
 }
 
 
@@ -124,11 +129,25 @@ def discover_oauth(resource_url: str, *, allowed_hosts: tuple[str, ...] | None =
                 pass
 
         issuer = _is_public_https(auth_server or origin, allowed_hosts)
-        # 2. Fetch RFC 8414 Authorization Server Metadata (or OIDC fallback).
+        # 2. Fetch RFC 8414 Authorization Server Metadata (including path-inserted well-known URLs).
+        issuer_parsed = urlparse(issuer)
+        issuer_origin = f"{issuer_parsed.scheme}://{issuer_parsed.netloc}"
+        issuer_path = issuer_parsed.path.rstrip("/")
+        candidates = []
+        if issuer_path:
+            candidates.extend([
+                f"{issuer_origin}/.well-known/oauth-authorization-server{issuer_path}",
+                f"{issuer_origin}/.well-known/openid-configuration{issuer_path}",
+            ])
+        candidates.extend([
+            f"{issuer.rstrip('/')}/.well-known/oauth-authorization-server",
+            f"{issuer.rstrip('/')}/.well-known/openid-configuration",
+            f"{origin}/.well-known/oauth-authorization-server",
+        ])
         meta = None
-        for suffix in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
+        for candidate in dict.fromkeys(candidates):
             try:
-                r = client.get(issuer.rstrip("/") + suffix)
+                r = client.get(candidate)
                 if r.status_code == 200:
                     data = r.json()
                     if isinstance(data, dict) and data.get("authorization_endpoint") and data.get("token_endpoint"):
@@ -518,8 +537,9 @@ def connect_provider(project, vault, provider: str, *, target: str = "downstream
                 "code_challenge_method": "S256",
                 "resource": resource,
             }
-            if scopes:
-                params["scope"] = scopes
+            effective_scope = scopes if scopes is not None else DEFAULT_DOWNSTREAM_SCOPES.get(provider)
+            if effective_scope:
+                params["scope"] = effective_scope
             auth_url = meta["authorization_endpoint"] + "?" + urlencode(params)
             if on_url:
                 on_url(auth_url)
