@@ -16,9 +16,12 @@ from .downstream import validate_token, PROFILES
 from .reconcile import effective_variables
 from .pilot import prepare_pilot, bulk_import, local_readiness
 from .providers import reject_live_stripe, ProviderError, validate_runtime_value, validate_bearer_token
-from .registrar import DomainWorkflow, credential_names, validate_credentials
+from .registrar import DomainWorkflow, credential_names, validate_credentials, validate_registrant_contact
 from .launch import ProductionLaunch, credential_spec, validate_launch_credential, VALUE_ENV, CREDENTIAL_ENV
-from .oauth import connect_provider
+from .oauth import connect_provider, connect_global_provider
+from .oneshot import check_oneshot_readiness, PRESETS
+from .dashboard import GLOBAL_CREDENTIAL_SLOTS
+from .vault import GLOBAL_PROJECT
 
 def prompt_secret(label: str) -> str:
     if not sys.stdin.isatty():
@@ -106,12 +109,21 @@ def main():
     launch_credential.add_argument("name", choices=["CLOUDFLARE_DNS_TOKEN","PORKBUN_DNS_KEYS","STRIPE_LIVE_TOKEN",
         "LAUNCH_INFISICAL_CLIENT_ID","LAUNCH_INFISICAL_CLIENT_SECRET"])
     connect = sub.add_parser("connect", help="Sign in to a provider in your browser via OAuth 2.1 (PKCE/DCR) or Device Flow")
-    connect.add_argument("project")
+    connect.add_argument("project", nargs="?")
+    connect.add_argument("--global", dest="global_scope", action="store_true",
+                         help="Store OAuth credentials in the shared _global profile (no project manifest required)")
     connect.add_argument("--provider", choices=sorted(set(PROFILES) | {"cloudflare_pages"}), required=True)
     connect.add_argument("--target", choices=["downstream", "provider"], default="downstream")
     connect.add_argument("--client-id")
     connect.add_argument("--scope")
     connect.add_argument("--no-browser", action="store_true")
+    oneshot = sub.add_parser("oneshot", help="Describe a webapp to decide architecture, OAuth connectors, and clear all blockers upfront")
+    oneshot.add_argument("description", nargs="?", help="Plain-English description of the webapp you want to build")
+    oneshot.add_argument("--project", help="Optional registered project slug to include in blocker checks")
+    oneshot.add_argument("--connectors", help="Comma-separated connector overrides (cloudflare,vercel,supabase,stripe,github,domain,email,workers)")
+    oneshot.add_argument("--preset", choices=sorted(PRESETS), help="Optional stack preset")
+    oneshot.add_argument("--check", action="store_true", help="Print JSON readiness report without interactive prompts")
+    oneshot.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "draft":
@@ -146,6 +158,135 @@ def main():
         if args.command == "dashboard":
             run_dashboard(Vault(state, mac_keychain_key(state)), args.port)
             return
+        if args.command == "connect" and args.global_scope:
+            if not sys.stdin.isatty():
+                raise VaultError("Browser OAuth sign-in requires a local interactive terminal")
+            init_needed = not (state / "vault.sqlite3").exists()
+            vault = Vault(state, mac_keychain_key(state, initialize=init_needed), initialize=init_needed)
+            result = connect_global_provider(
+                vault, args.provider,
+                client_id=args.client_id,
+                scopes=args.scope,
+                open_browser=not args.no_browser,
+                on_url=lambda url: print(f"Open to authorize {args.provider}: {url}", file=sys.stderr, flush=True),
+                on_device_code=lambda uri, code: print(f"Open {uri} and enter code: {code}", file=sys.stderr, flush=True),
+            )
+            print(json.dumps(result, indent=2))
+            return
+        if args.command == "oneshot":
+            init_needed = not (state / "vault.sqlite3").exists()
+            vault = Vault(state, mac_keychain_key(state, initialize=init_needed), initialize=init_needed)
+            project = None
+            if args.project:
+                if not PROJECT.fullmatch(args.project):
+                    raise PolicyError("Invalid project")
+                path = registry / f"{args.project}.json"
+                check_private_file(path)
+                project = load_manifest(path)
+            desc = args.description
+            connectors = [c.strip() for c in args.connectors.split(",") if c.strip()] if args.connectors else None
+            if not desc and not project and not connectors and not args.preset and not args.check and sys.stdin.isatty():
+                desc = owner_input("Describe your webapp (e.g. SaaS with Stripe, Supabase, custom domain): ").strip()
+            report = check_oneshot_readiness(vault, project=project, description=desc,
+                                             connectors=connectors, preset=args.preset)
+            if args.check:
+                print(json.dumps(report, indent=2))
+                raise SystemExit(0 if report["ready"] else 1)
+            if not sys.stdin.isatty():
+                print(json.dumps(report, indent=2))
+                raise SystemExit(0 if report["ready"] else 1)
+            print("\n=== Recommended Architecture ===", file=sys.stderr)
+            for layer, choice in report["architecture"].items():
+                if choice:
+                    print(f"  {layer:15s}: {choice}", file=sys.stderr)
+            if report["reasons"]:
+                print("\nWhy:", file=sys.stderr)
+                for k, why in report["reasons"].items():
+                    print(f"  - {k}: {why}", file=sys.stderr)
+            if report["cleared"]:
+                print("\nAlready ready:", file=sys.stderr)
+                for item in report["cleared"]:
+                    print(f"  [OK] {item['title']}", file=sys.stderr)
+            attempted_oauth: set[str] = set()
+            while True:
+                report = check_oneshot_readiness(vault, project=project, description=desc,
+                                                 connectors=connectors, preset=args.preset)
+                if report["ready"]:
+                    print("\n[READY] All connectors and prerequisites cleared. You can write and deploy now!", file=sys.stderr)
+                    print(json.dumps(report, indent=2))
+                    return
+                progressed = False
+                for blocker in report["blockers"]:
+                    b_id = blocker["id"]
+                    cat = blocker["category"]
+                    if cat == "oauth" and blocker.get("oauth_provider") and b_id not in attempted_oauth:
+                        prov = blocker["oauth_provider"]
+                        attempted_oauth.add(b_id)
+                        ans = owner_input(f"\n[Blocker] {blocker['title']}\n  {blocker['reason']}\n  Connect {prov} in your browser now? [Y/n]: ").strip().lower()
+                        if ans in ("", "y", "yes"):
+                            res = connect_global_provider(
+                                vault, prov, open_browser=not args.no_browser,
+                                on_url=lambda url, p=prov: print(f"  Open to authorize {p}: {url}", file=sys.stderr, flush=True),
+                                on_device_code=lambda uri, code: print(f"  Open {uri} and enter code: {code}", file=sys.stderr, flush=True),
+                            )
+                            print(f"  Connected {prov}!" + (f" Auto-minted: {', '.join(res['bootstrapped'])}" if res.get("bootstrapped") else ""), file=sys.stderr)
+                            progressed = True
+                            break
+                    elif cat == "credential" and blocker.get("credential_slot") and b_id not in attempted_oauth:
+                        slot = blocker["credential_slot"]
+                        attempted_oauth.add(b_id)
+                        if slot in GLOBAL_CREDENTIAL_SLOTS:
+                            ans = owner_input(f"\n[Blocker] {blocker['title']}\n  {blocker['reason']}\n  Enroll {slot} now? [Y/n]: ").strip().lower()
+                            if ans in ("", "y", "yes"):
+                                env, key = GLOBAL_CREDENTIAL_SLOTS[slot]
+                                tok = prompt_secret(f"  Paste {key}: ").strip()
+                                validate_bearer_token(tok)
+                                vault._write(GLOBAL_PROJECT, env, key, tok, replace=True)
+                                print(f"  Saved {key} in encrypted _global vault.", file=sys.stderr)
+                                progressed = True
+                                break
+                    elif cat == "contact" and b_id == "contact:registrant" and b_id not in attempted_oauth:
+                        attempted_oauth.add(b_id)
+                        ans = owner_input(f"\n[Blocker] {blocker['title']}\n  {blocker['reason']}\n  Enter ICANN registrant contact now? [Y/n]: ").strip().lower()
+                        if ans in ("", "y", "yes"):
+                            contact = validate_registrant_contact({
+                                "email": owner_input("  Email: ").strip(),
+                                "phone": owner_input("  Phone (e.g. +1.5555555555): ").strip(),
+                                "postal_info": {
+                                    "name": owner_input("  Full name: ").strip(),
+                                    "address": {
+                                        "street": owner_input("  Street address: ").strip(),
+                                        "city": owner_input("  City: ").strip(),
+                                        "state": owner_input("  State/Region: ").strip(),
+                                        "postal_code": owner_input("  Postal/ZIP code: ").strip(),
+                                        "country_code": (owner_input("  Country code [US]: ").strip() or "US").upper(),
+                                    },
+                                },
+                            })
+                            vault._write(GLOBAL_PROJECT, "registrar", "REGISTRANT_CONTACT",
+                                         json.dumps(contact, separators=(",", ":")), replace=True)
+                            print("  Saved ICANN registrant contact in encrypted _global vault.", file=sys.stderr)
+                            progressed = True
+                            break
+                    elif cat == "variable" and project is not None and b_id not in attempted_oauth:
+                        attempted_oauth.add(b_id)
+                        var_name = b_id.split(":", 1)[1]
+                        var = next((v for v in project.for_environment("preview") if v.name == var_name and v.source == "vault"), None)
+                        if var is not None:
+                            ans = owner_input(f"\n[Blocker] {blocker['title']}\n  Enroll preview value for {var_name} now? [Y/n]: ").strip().lower()
+                            if ans in ("", "y", "yes"):
+                                val = prompt_secret(f"  Value for {var_name}: ")
+                                validate_runtime_value(var, val)
+                                vault._write(project.slug, "preview", var_name, val, replace=True)
+                                print(f"  Stored {var_name} in encrypted vault.", file=sys.stderr)
+                                progressed = True
+                                break
+                if not progressed:
+                    break
+            report = check_oneshot_readiness(vault, project=project, description=desc,
+                                             connectors=connectors, preset=args.preset)
+            print(json.dumps(report, indent=2))
+            raise SystemExit(0 if report["ready"] else 1)
         if args.command == "amend":
             project = load_manifest(args.manifest)
             if not sys.stdin.isatty() or input(f"Approve additive policy for {project.slug}? Type its slug: ") != project.slug:
@@ -170,7 +311,7 @@ def main():
                 raise
             print("Owner policy registered.")
             return
-        if not PROJECT.fullmatch(args.project):
+        if not args.project or not PROJECT.fullmatch(args.project):
             raise PolicyError("Invalid project")
         path = registry/f"{args.project}.json"
         check_private_file(path)

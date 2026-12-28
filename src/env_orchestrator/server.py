@@ -20,6 +20,7 @@ from .registrar import DomainWorkflow
 from .launch import ProductionLaunch
 from .oauth import refresh_if_needed
 from .email_setup import orchestrate_domain_email
+from .oneshot import check_oneshot_readiness
 
 def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None, webhook_factory=None, registrar_transport=None, launch_transports=None, launch_health_probe=None) -> FastMCP:
     options = {}
@@ -33,6 +34,7 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
     production = ProductionLaunch(project, vault, transports=launch_transports, health_probe=launch_health_probe)
     downstream = Gateway(project, vault, downstream_factory, webhook_factory)
     mcp = FastMCP("env-orchestrator", **options, instructions=(
+        "Before writing or deploying a webapp, call plan_oneshot(description=...) first so Env Orchestrator decides the architecture, required OAuth connectors, and any remaining blockers up front. "
         "Use project_status, discover_environment, plan_requested_variables and ensure_environment to resolve and distribute variables across enrolled platforms. For opted-in new projects use plan_provision then provision_project. sync_environment can create missing "
         "pre-authorized non-production variables; it never exposes values or changes production. The separate launch_production workflow can execute an exact locally owner-approved production policy and commit; call plan_launch first. "
         "Existing values are not compared or intentionally overwritten. GitHub/Cloudflare require opt-in to non-atomic creates; use orchestrate_preview for pre-enrolled deployments. Use quote_domains, register_domain and domain_status for exact owner-enrolled domains. Never attempt another registration after an uncertain result; local owner approval is required."))
@@ -151,10 +153,10 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             return deployment_factory()
         if project.pages_deploy:
             return PagesPreviewDeployment(project, vault,
-                vault._read(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"),
-                vault._read(project.slug, "provider", "GITHUB_TOKEN"))
-        return PreviewDeployment(project, vault, vault._read(project.slug, "provider", "VERCEL_TOKEN"),
-                                 vault._read(project.slug, "provider", "GITHUB_TOKEN"))
+                vault.read_or_global(project.slug, "provider", "CLOUDFLARE_PAGES_TOKEN"),
+                vault.read_or_global(project.slug, "provider", "GITHUB_TOKEN"))
+        return PreviewDeployment(project, vault, vault.read_or_global(project.slug, "provider", "VERCEL_TOKEN"),
+                                 vault.read_or_global(project.slug, "provider", "GITHUB_TOKEN"))
     def deployment_action(action):
         adapter = None
         try:
@@ -178,7 +180,7 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             if not project.provision_name:
                 return provisioning_status(project, vault)
             instance = provision_factory() if provision_factory else VercelProjects(
-                project, vault._read(project.slug, "provider", "VERCEL_TOKEN"))
+                project, vault.read_or_global(project.slug, "provider", "VERCEL_TOKEN"))
             return fn(project, vault, instance)
         except (PolicyError, VaultError, ProviderError):
             return {"state": "blocked_or_unavailable"}
@@ -190,6 +192,15 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
             return fn(*args)
         except (PolicyError, ProviderError, VaultError):
             return {"state": "blocked_or_unavailable"}
+
+    @mcp.tool()
+    def plan_oneshot(description: str | None = None, connectors: list[str] | None = None, preset: str | None = None) -> dict:
+        """Analyze a webapp description to decide architecture, required OAuth connectors, and every remaining blocker upfront before writing or deploying code. Never exposes secret values."""
+        try:
+            return check_oneshot_readiness(vault, project=project, description=description,
+                                           connectors=connectors, preset=preset)
+        except (PolicyError, VaultError):
+            return {"ready": False, "status": "blocked_or_unavailable"}
 
     @mcp.tool()
     def plan_launch() -> dict:

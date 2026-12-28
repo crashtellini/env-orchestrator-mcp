@@ -7,7 +7,8 @@ import re
 import secrets
 import threading
 from .downstream import validate_token
-from .oauth import connect_provider
+from .oauth import connect_provider, connect_global_provider
+from .oneshot import check_oneshot_readiness
 from .onboarding import codex_config
 from .policy import PROJECT, PolicyError, load_manifest
 from .providers import ProviderError, validate_bearer_token
@@ -20,7 +21,8 @@ MAX_POST_BYTES = 32768
 ACTION_PATH = re.compile(
     r"^/api/projects/([a-z0-9][a-z0-9-]{0,62})/(credential|oauth/start|domain/quote|domain/approve|domain/contact)$"
 )
-GLOBAL_ACTION_PATH = re.compile(r"^/api/global/(credential|contact)$")
+GLOBAL_ACTION_PATH = re.compile(r"^/api/global/(credential|contact|oauth/start|oneshot/plan)$")
+GLOBAL_OAUTH_PROVIDERS = ("cloudflare", "stripe", "supabase", "vercel")
 GLOBAL_CREDENTIAL_SLOTS = {
     "cloudflare_registrar": ("registrar", "CLOUDFLARE_REGISTRAR_TOKEN"),
     "porkbun_registrar": ("registrar", "PORKBUN_KEYS"),
@@ -52,8 +54,9 @@ p{margin:6px 0;color:var(--muted)}.eyebrow{font-size:11px;letter-spacing:.17em;f
 button{border:1px solid var(--line);background:#193044;color:var(--text);padding:8px 14px;border-radius:9px;font:inherit;font-size:13px;cursor:pointer}
 button:hover,button:focus-visible{border-color:var(--accent)}button:disabled{opacity:.55;cursor:not-allowed}
 button.primary{background:#17473c;border-color:#2b7a67;color:#eafff8}
-input,select{border:1px solid var(--line);background:#0b131e;color:var(--text);padding:8px 10px;border-radius:8px;font:inherit;font-size:13px}
-input:focus,select:focus{outline:none;border-color:var(--accent)}
+input,select,textarea{border:1px solid var(--line);background:#0b131e;color:var(--text);padding:8px 10px;border-radius:8px;font:inherit;font-size:13px}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
+textarea{width:100%;min-height:70px;resize:vertical}
 .summary{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:16px}
 .metric,article{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}.metric strong{display:block;font-size:30px;color:var(--accent);letter-spacing:-.04em}
 article{margin-bottom:16px}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:8px}table{width:100%;border-collapse:collapse;font-size:13px;text-align:left}
@@ -272,11 +275,92 @@ function buildDomainBox(p){
   return box;
 }
 
+async function startGlobalOAuth(provider, btn, msg){
+  btn.disabled = true; msg.className = 'status-msg'; msg.textContent = 'Starting global browser OAuth for ' + provider + '...';
+  try{
+    const res = await apiPost('/api/global/oauth/start', {provider});
+    if(res.opened_in_browser){
+      msg.textContent = 'Opened ' + provider + ' in your system browser. Approve there — this page will refresh automatically.';
+      let tries = 0;
+      const poll = setInterval(async () => {
+        tries += 1;
+        await load();
+        if(tries >= 30) clearInterval(poll);
+      }, 3000);
+    } else if(res.auth_url){
+      window.open(res.auth_url, '_blank', 'noopener');
+      msg.textContent = 'Approve in the opened ' + provider + ' tab, then click Refresh.';
+    } else {
+      msg.textContent = 'Connected ' + provider + ' globally.';
+      await load();
+    }
+  }catch(e){
+    msg.className = 'status-msg err'; msg.textContent = e.message || 'Global OAuth failed';
+  }finally{ btn.disabled = false; }
+}
+
+function buildOneshotCard(){
+  const card = el('article');
+  card.append(el('h2', 'One-Shot Webapp Planner'));
+  card.append(el('p', 'Describe what you want to build. Env Orchestrator decides the architecture, required OAuth connectors, and every blocker upfront so your agent can write and deploy without getting stuck.'));
+  const box = el('div', undefined, 'panel-box');
+  const ta = document.createElement('textarea');
+  ta.placeholder = 'e.g. A SaaS store with Stripe checkout, Supabase user auth, a custom domain, and support email';
+  const row = el('div', undefined, 'row');
+  const analyzeBtn = el('button', 'Analyze Architecture & Blockers', 'primary');
+  const msg = el('p', '', 'status-msg');
+  const out = el('div');
+  analyzeBtn.addEventListener('click', async () => {
+    analyzeBtn.disabled = true; msg.className = 'status-msg'; msg.textContent = 'Analyzing architecture and checking blockers...';
+    out.replaceChildren();
+    try{
+      const plan = await apiPost('/api/global/oneshot/plan', {description: ta.value});
+      msg.className = 'status-msg' + (plan.ready ? '' : ' err');
+      msg.textContent = plan.ready ? 'READY TO WRITE & DEPLOY — ' + plan.summary : plan.summary;
+      const archChips = el('div', undefined, 'chips');
+      for(const [layer, choice] of Object.entries(plan.architecture || {})){
+        if(choice) archChips.append(el('span', layer + ': ' + choice, 'chip ok'));
+      }
+      out.append(el('h3', 'Recommended Architecture'), archChips);
+      if(plan.cleared && plan.cleared.length){
+        const cChips = el('div', undefined, 'chips');
+        for(const item of plan.cleared) cChips.append(el('span', '✓ ' + item.title, 'chip ok'));
+        out.append(el('h3', 'Already Cleared'), cChips);
+      }
+      if(plan.blockers && plan.blockers.length){
+        out.append(el('h3', 'Blockers to Clear Upfront'));
+        for(const b of plan.blockers){
+          const bRow = el('div', undefined, 'row');
+          bRow.append(el('span', b.title + ' — ' + b.reason, 'chip missing'));
+          if(b.oauth_provider && ['cloudflare','stripe','supabase','vercel'].includes(b.oauth_provider)){
+            const oBtn = el('button', 'Connect ' + b.oauth_provider + ' (Browser OAuth)', 'primary');
+            oBtn.addEventListener('click', () => startGlobalOAuth(b.oauth_provider, oBtn, msg));
+            bRow.append(oBtn);
+          }
+          out.append(bRow);
+        }
+      }
+      if(plan.next_command){
+        out.append(el('h3', 'Or Clear All Blockers in One CLI Command'), el('pre', plan.next_command));
+      }
+    }catch(e){
+      msg.className = 'status-msg err'; msg.textContent = e.message || 'Unable to analyze project';
+    }finally{ analyzeBtn.disabled = false; }
+  });
+  row.append(analyzeBtn);
+  box.append(ta, row, msg, out);
+  card.append(box);
+  return card;
+}
+
 function buildGlobalCard(g){
   const card = el('article');
   card.append(el('h2', 'Global Account Profile (Shared Across All Projects)'));
-  card.append(el('p', 'Enroll credentials and ICANN registrant contact once here — every current and future project inherits them automatically.'));
+  card.append(el('p', 'Connect OAuth providers, API tokens, and ICANN registrant contact once here — every current and future project inherits them automatically.'));
   const chips = el('div', undefined, 'chips');
+  for(const [k, v] of Object.entries(g.oauth || {})){
+    chips.append(el('span', 'oauth/' + k + ': ' + (v ? 'connected' : 'not connected'), 'chip ' + (v ? 'ok' : 'missing')));
+  }
   for(const [k, v] of Object.entries(g.credentials || {})){
     chips.append(el('span', k + ': ' + (v ? 'enrolled' : 'not set'), 'chip ' + (v ? 'ok' : 'missing')));
   }
@@ -284,6 +368,13 @@ function buildGlobalCard(g){
   card.append(chips);
   const box = el('div', undefined, 'panel-box');
   const msg = el('p', '', 'status-msg');
+  const oauthRow = el('div', undefined, 'row');
+  for(const [prov, connected] of Object.entries(g.oauth || {})){
+    const oBtn = el('button', (connected ? 'Reconnect ' : 'Connect ') + prov + ' (Browser OAuth)', connected ? '' : 'primary');
+    oBtn.addEventListener('click', () => startGlobalOAuth(prov, oBtn, msg));
+    oauthRow.append(oBtn);
+  }
+  box.append(oauthRow);
   const row = el('div', undefined, 'row');
   const sel = document.createElement('select');
   for(const k of Object.keys(g.credentials || {})){
@@ -315,7 +406,45 @@ function buildGlobalCard(g){
     }finally{ save.disabled = false; }
   });
   row.append(sel, inp1, inp2, save);
-  box.append(row, msg);
+  box.append(row);
+  const contactDetails = el('details');
+  contactDetails.append(el('summary', g.registrant_contact ? 'Update Global ICANN Registrant Contact' : 'Set Global ICANN Registrant Contact (for one-shot domain registration)'));
+  const fields = [
+    ['name', 'Full name'], ['email', 'Email'], ['phone', 'Phone (+1.5555555555)'],
+    ['street', 'Street address'], ['city', 'City'], ['state', 'State (e.g. CA)'],
+    ['postal_code', 'ZIP / Postal code'], ['country_code', 'Country (US)'],
+  ];
+  const inputs = {};
+  const formGrid = el('div', undefined, 'row');
+  for(const [k, label] of fields){
+    const inp = document.createElement('input');
+    inp.type = 'text'; inp.placeholder = label;
+    if(k === 'country_code') inp.value = 'US';
+    inputs[k] = inp; formGrid.append(inp);
+  }
+  const saveContact = el('button', 'Save Global Registrant Contact', 'primary');
+  saveContact.addEventListener('click', async () => {
+    saveContact.disabled = true; msg.className = 'status-msg'; msg.textContent = 'Encrypting registrant contact...';
+    try{
+      await apiPost('/api/global/contact', {
+        email: inputs.email.value, phone: inputs.phone.value,
+        postal_info: {
+          name: inputs.name.value,
+          address: {
+            street: inputs.street.value, city: inputs.city.value, state: inputs.state.value,
+            postal_code: inputs.postal_code.value, country_code: inputs.country_code.value.toUpperCase(),
+          },
+        },
+      });
+      msg.textContent = 'Global registrant contact encrypted and saved.';
+      await load();
+    }catch(e){
+      msg.className = 'status-msg err'; msg.textContent = e.message || 'Invalid registrant contact';
+    }finally{ saveContact.disabled = false; }
+  });
+  const cBtnRow = el('div', undefined, 'row'); cBtnRow.append(saveContact);
+  contactDetails.append(formGrid, cBtnRow);
+  box.append(contactDetails, msg);
   card.append(box);
   return card;
 }
@@ -324,6 +453,7 @@ function render(data){
 const projects=data.projects;$('summary').replaceChildren();$('projects').replaceChildren();
 const metrics=[['Projects',projects.length],['Declared variables',projects.reduce((n,p)=>n+p.variables.length,0)],['Enrolled providers',projects.reduce((n,p)=>n+Object.values(p.credentials).filter(Boolean).length,0)]];
 metrics.forEach(([label,count])=>{let box=el('div',undefined,'metric');box.append(el('strong',String(count)),el('p',label));$('summary').append(box)});
+$('projects').append(buildOneshotCard());
 if(data.global) $('projects').append(buildGlobalCard(data.global));
 for(const p of projects){
 let card=el('article');card.append(el('h2',p.project),el('p',p.repository+' · '+p.provisioning.state));
@@ -404,6 +534,7 @@ def snapshot(vault):
         except (ValueError, OSError, RuntimeError):
             invalid += 1
     global_profile = {
+        "oauth": {p: vault.exists(GLOBAL_PROJECT, "downstream", p) for p in GLOBAL_OAUTH_PROVIDERS},
         "credentials": {slot: vault.exists(GLOBAL_PROJECT, env, key)
                         for slot, (env, key) in GLOBAL_CREDENTIAL_SLOTS.items()},
         "registrant_contact": vault.exists(GLOBAL_PROJECT, "registrar", "REGISTRANT_CONTACT"),
@@ -445,6 +576,41 @@ def _store_credential(project, vault, payload):
         vault._write(project.slug, "downstream", provider, value, replace=True)
         return {"status": "stored", "kind": kind, "provider": provider}
     raise PolicyError("Unsupported credential kind")
+
+
+def _start_global_oauth_flow(vault, payload, *, oauth_transport=None):
+    provider = payload.get("provider")
+    client_id = payload.get("client_id")
+    scopes = payload.get("scopes")
+    ready = threading.Event()
+    box = {}
+
+    def on_url(url):
+        box["auth_url"] = url
+        ready.set()
+
+    def worker():
+        try:
+            box["result"] = connect_global_provider(
+                vault, provider, client_id=client_id, scopes=scopes,
+                open_browser=(oauth_transport is None),
+                on_url=on_url, transport=oauth_transport,
+            )
+        except (PolicyError, ProviderError, VaultError) as exc:
+            box["error"] = str(exc)
+        finally:
+            ready.set()
+
+    threading.Thread(target=worker, daemon=True).start()
+    ready.wait(timeout=15)
+    if "error" in box:
+        raise PolicyError(box["error"])
+    if "auth_url" in box:
+        return {"status": "authorize", "auth_url": box["auth_url"], "provider": provider,
+                "opened_in_browser": oauth_transport is None}
+    if "result" in box:
+        return box["result"]
+    raise ProviderError("Timed out initializing global browser OAuth")
 
 
 def _start_oauth_flow(project, vault, payload, *, oauth_transport=None):
@@ -589,6 +755,20 @@ def create_dashboard(vault, port=0, token=None, *, registrar_transport=None, oau
                             validate_bearer_token(value)
                             vault._write(GLOBAL_PROJECT, env, key, value, replace=True)
                         result = {"status": "stored", "scope": "global", "slot": slot}
+                    elif gmatch[1] == "oauth/start":
+                        result = _start_global_oauth_flow(vault, payload, oauth_transport=oauth_transport)
+                    elif gmatch[1] == "oneshot/plan":
+                        desc = payload.get("description")
+                        conns = payload.get("connectors")
+                        preset = payload.get("preset")
+                        proj_slug = payload.get("project")
+                        proj_obj = _load_registered_project(vault, proj_slug) if isinstance(proj_slug, str) and proj_slug else None
+                        result = check_oneshot_readiness(
+                            vault, project=proj_obj,
+                            description=desc if isinstance(desc, str) else None,
+                            connectors=conns if isinstance(conns, list) else None,
+                            preset=preset if isinstance(preset, str) else None,
+                        )
                     else:
                         clean = validate_registrant_contact(payload)
                         vault._write(GLOBAL_PROJECT, "registrar", "REGISTRANT_CONTACT",
