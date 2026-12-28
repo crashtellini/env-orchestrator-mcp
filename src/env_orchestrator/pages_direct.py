@@ -562,6 +562,9 @@ def attach_custom_domain(
                else pages_tok)
     validate_bearer_token(dns_tok)
 
+    apex = ".".join(domain.split(".")[-2:])
+    www_domain = f"www.{domain}" if domain == apex else None
+
     with httpx.Client(
         base_url="https://api.cloudflare.com/client/v4",
         headers={"Authorization": f"Bearer {pages_tok}"},
@@ -573,15 +576,21 @@ def attach_custom_domain(
         acct = _resolve_account_id(cf_pages, effective_acct)
         domains_path = f"/accounts/{acct}/pages/projects/{slug}/domains"
         existing_domains = _cf_json(cf_pages, "GET", domains_path) or []
-        already = any(isinstance(d, dict) and str(d.get("name", "")).lower() == domain for d in existing_domains)
-        if not already:
+        existing_names = {str(d.get("name", "")).lower() for d in existing_domains if isinstance(d, dict)}
+        if domain not in existing_names:
             _cf_json(cf_pages, "POST", domains_path, payload={"name": domain})
             domain_attach = "attached"
         else:
             domain_attach = "already_attached"
+        www_attach = None
+        if www_domain:
+            if www_domain not in existing_names:
+                _cf_json(cf_pages, "POST", domains_path, payload={"name": www_domain})
+                www_attach = "attached"
+            else:
+                www_attach = "already_attached"
 
-    # Missing-only CNAME record in Cloudflare DNS zone
-    apex = ".".join(domain.split(".")[-2:])
+    # Missing-only CNAME records in Cloudflare DNS zone (apex + www)
     with httpx.Client(
         base_url="https://api.cloudflare.com/client/v4",
         headers={"Authorization": f"Bearer {dns_tok}"},
@@ -606,6 +615,20 @@ def attach_custom_domain(
                 "ttl": 1,
             })
             dns_state = "created"
+        www_dns_state = None
+        if www_domain:
+            www_records = _cf_json(cf_dns, "GET", f"/zones/{zone_id}/dns_records", params={"name": www_domain}) or []
+            if www_records:
+                www_dns_state = "already_present"
+            else:
+                _cf_json(cf_dns, "POST", f"/zones/{zone_id}/dns_records", payload={
+                    "type": "CNAME",
+                    "name": www_domain,
+                    "content": f"{slug}.pages.dev",
+                    "proxied": True,
+                    "ttl": 1,
+                })
+                www_dns_state = "created"
 
     result = {
         "state": "attached",
@@ -614,6 +637,7 @@ def attach_custom_domain(
         "url": f"https://{domain}",
         "pages_domain": domain_attach,
         "dns_record": dns_state,
+        **({"www_domain": www_domain, "www_pages_domain": www_attach, "www_dns_record": www_dns_state} if www_domain else {}),
     }
 
     if forward_email_to:
