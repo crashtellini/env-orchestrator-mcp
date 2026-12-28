@@ -51,7 +51,10 @@ DEFAULT_SCOPES = {
 
 DEFAULT_DOWNSTREAM_SCOPES = {
     "stripe": "mcp",
-    "cloudflare": "offline_access user:read account:read page.read page.write registrar-domains.read registrar-domains.admin zone.read zone.write",
+    "cloudflare": (
+        "offline_access user:read account:read account-api-tokens.write "
+        "page.read page.write registrar-domains.read registrar-domains.admin zone.read zone.write"
+    ),
 }
 
 
@@ -485,6 +488,94 @@ def refresh_if_needed(vault, project_slug: str, namespace: str, key: str, *,
     return True
 
 
+def bootstrap_cloudflare_tokens(vault, token: str, account_id: str | None = None, *,
+                                session_factory=None) -> list[str]:
+    """Mint scoped Cloudflare Pages and Registrar tokens directly into _global via OAuth."""
+    import asyncio
+    from .downstream import native_session, result_object
+    from .vault import GLOBAL_PROJECT
+
+    factory = session_factory or native_session
+    minted = []
+
+    async def _run():
+        nonlocal account_id
+        async with asyncio.timeout(45), factory(PROFILES["cloudflare"], token) as session:
+            async def cf_call(method, path, body=None, acct=None):
+                req = {"method": method, "path": path}
+                if body is not None:
+                    req["body"] = body
+                code = f"async () => await cloudflare.request({json.dumps(req, separators=(',', ':'))})"
+                args = {"code": code}
+                if acct:
+                    args["account_id"] = acct
+                res = await session.call_tool("execute", args)
+                data = result_object(res)
+                if not isinstance(data, dict) or data.get("success") is not True:
+                    raise OAuthError("Cloudflare token bootstrap request unsuccessful")
+                return data.get("result")
+
+            if not account_id:
+                accts = await cf_call("GET", "/accounts")
+                if not isinstance(accts, list) or len(accts) != 1 or not isinstance(accts[0].get("id"), str):
+                    return []
+                account_id = accts[0]["id"]
+
+            group_code = (
+                f"async () => {{ const r = await cloudflare.request({{method:'GET',"
+                f"path:'/accounts/{account_id}/tokens/permission_groups'}}); "
+                f"return {{success: r.success, result: (r.result || []).filter("
+                f"g => /registrar|pages|workers scripts/i.test(g.name || '')).map(g => ({{id: g.id, name: g.name}}))}}; }}"
+            )
+            gres = await session.call_tool("execute", {"account_id": account_id, "code": group_code})
+            gdata = result_object(gres)
+            groups = gdata.get("result") if isinstance(gdata, dict) and gdata.get("success") is True else None
+            if not isinstance(groups, list):
+                return []
+
+            def find_group(patterns):
+                for pat in patterns:
+                    for g in groups:
+                        name = g.get("name", "") if isinstance(g, dict) else ""
+                        if isinstance(name, str) and re.fullmatch(pat, name, re.I) and isinstance(g.get("id"), str):
+                            return g["id"]
+                return None
+
+            specs = [
+                ("provider", "CLOUDFLARE_PAGES_TOKEN", "env-orchestrator-pages",
+                 [r"Pages Write", r"Cloudflare Pages Write"]),
+                ("registrar", "CLOUDFLARE_REGISTRAR_TOKEN", "env-orchestrator-registrar",
+                 [r"Registrar Domains Admin", r"Domain Registrar Write", r"Registrar.*Admin"]),
+            ]
+            for env, key, label, patterns in specs:
+                if vault.exists(GLOBAL_PROJECT, env, key):
+                    continue
+                gid = find_group(patterns)
+                if not gid:
+                    continue
+                payload = {
+                    "name": label,
+                    "policies": [{
+                        "effect": "allow",
+                        "resources": {f"com.cloudflare.api.account.{account_id}": "*"},
+                        "permission_groups": [{"id": gid}],
+                    }],
+                }
+                created = await cf_call("POST", f"/accounts/{account_id}/tokens", body=payload, acct=account_id)
+                val = created.get("value") if isinstance(created, dict) else None
+                if isinstance(val, str):
+                    validate_bearer_token(val)
+                    vault._write(GLOBAL_PROJECT, env, key, val, replace=True)
+                    vault.audit(GLOBAL_PROJECT, env, key, "oauth_token_bootstrapped")
+                    minted.append(key)
+        return minted
+
+    try:
+        return asyncio.run(_run())
+    except Exception:
+        return minted
+
+
 def connect_provider(project, vault, provider: str, *, target: str = "downstream",
                      client_id: str | None = None, scopes: str | None = None,
                      open_browser: bool = True, on_url=None, on_device_code=None,
@@ -557,9 +648,19 @@ def connect_provider(project, vault, provider: str, *, target: str = "downstream
         store_oauth_token(vault, project.slug, namespace, key,
                           token_data=token_data, token_endpoint=meta["token_endpoint"],
                           client_id=cid, provider=provider)
+        from .vault import GLOBAL_PROJECT
+        store_oauth_token(vault, GLOBAL_PROJECT, namespace, key,
+                          token_data=token_data, token_endpoint=meta["token_endpoint"],
+                          client_id=cid, provider=provider)
+        bootstrapped = []
+        if provider == "cloudflare":
+            acct = (project.pages_account or project.cloudflare_account
+                    or (project.domain.cloudflare_account if project.domain else None))
+            bootstrapped = bootstrap_cloudflare_tokens(vault, token_data["access_token"], acct)
         return {"status": "connected", "project": project.slug, "provider": provider,
                 "target": target, "flow": "oauth2_pkce_dcr" if not client_id else "oauth2_pkce",
-                "refreshable": bool(token_data.get("refresh_token"))}
+                "refreshable": bool(token_data.get("refresh_token")),
+                **({"bootstrapped": bootstrapped} if bootstrapped else {})}
 
     # target == "provider" (direct REST API credentials)
     if provider in ("cloudflare_pages", "cloudflare"):
