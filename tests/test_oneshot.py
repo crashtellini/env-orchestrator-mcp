@@ -347,6 +347,13 @@ class OneshotTests(unittest.TestCase):
         bad_dom = call("attach_custom_domain", {"slug": "rocket-site", "domain": "otherdomain.com"})
         self.assertEqual(bad_dom["state"], "blocked_or_unavailable")
 
+        # Subdomain custom_domain is accepted for attachment, but rejected for purchase.
+        sub_grant = approve_oneshot_session(self.vault, "sub-site", custom_domain="book.rocketsite.com")
+        self.assertEqual(sub_grant["custom_domain"], "book.rocketsite.com")
+        with self.assertRaises(PolicyError):
+            approve_oneshot_session(self.vault, "sub-site", custom_domain="book.rocketsite.com",
+                                    allow_purchase_domain=True, max_domain_cents=1500)
+
         # No secret ever leaked.
         blob = json.dumps({"p2": p2, "dep": dep, "dom": dom})
         for s in ("cf_oauth_tok_secret", "cf_pages_tok_secret", "cf_dns_tok_secret", "upload_jwt_123"):

@@ -34,6 +34,7 @@ from .vault import GLOBAL_PROJECT, VaultError
 
 SESSION_ENV = "oneshot_sessions"
 PAGES_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,57}$")
+HOSTNAME = re.compile(r"(?!xn--)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|dev|app)")
 MAX_SESSION_TTL = 86400
 DEFAULT_SESSION_TTL = 7200
 MAX_FILES = 5000
@@ -207,12 +208,12 @@ def approve_oneshot_session(
     if not isinstance(ttl_seconds, int) or not 60 <= ttl_seconds <= MAX_SESSION_TTL:
         raise PolicyError("One-shot session TTL must be between 60 and 86400 seconds")
     if custom_domain is not None:
-        if not isinstance(custom_domain, str) or not DOMAIN.fullmatch(custom_domain.lower()):
+        if not isinstance(custom_domain, str) or not HOSTNAME.fullmatch(custom_domain.lower()):
             raise PolicyError("Invalid custom domain in one-shot session grant")
         custom_domain = custom_domain.lower()
     if allow_purchase_domain:
-        if not custom_domain:
-            raise PolicyError("custom_domain is required when allow_purchase_domain is True")
+        if not custom_domain or not DOMAIN.fullmatch(custom_domain):
+            raise PolicyError("An apex custom_domain (e.g. mysite.com) is required when allow_purchase_domain is True")
         if max_domain_cents is None:
             max_domain_cents = DEFAULT_MAX_DOMAIN_CENTS
         if type(max_domain_cents) is not int or not 100 <= max_domain_cents <= MAX_ALLOWED_DOMAIN_CENTS:
@@ -546,7 +547,7 @@ def attach_custom_domain(
     """Attach an upfront-approved custom domain to a Pages project and create missing CNAME DNS."""
     if not isinstance(slug, str) or not PAGES_SLUG.fullmatch(slug):
         raise PolicyError("Invalid project slug")
-    if not isinstance(domain, str) or not DOMAIN.fullmatch(domain.lower()):
+    if not isinstance(domain, str) or not HOSTNAME.fullmatch(domain.lower()):
         raise PolicyError("Invalid domain name")
     domain = domain.lower()
 
@@ -767,7 +768,7 @@ def purchase_and_attach_domain(
     """Purchase an upfront-approved domain (within price cap, once) and wire it live to Cloudflare Pages."""
     if not isinstance(slug, str) or not PAGES_SLUG.fullmatch(slug):
         raise PolicyError("Invalid project slug")
-    if not isinstance(domain, str) or not DOMAIN.fullmatch(domain.lower()):
+    if not isinstance(domain, str) or not HOSTNAME.fullmatch(domain.lower()):
         raise PolicyError("Invalid domain name")
     domain = domain.lower()
 
