@@ -248,14 +248,27 @@ def check_oneshot_readiness(vault, *, project=None, description: str | None = No
                 block(
                     "token:cloudflare_workers", "credential", "cloudflare",
                     "Enroll Cloudflare Workers API token",
-                    "Needed to deploy Workers secrets.",
-                    "env-orchestrator oneshot --connectors cloudflare,workers",
+                    "Needed to deploy Workers secrets. Reconnecting Cloudflare OAuth auto-mints it.",
+                    "env-orchestrator connect --global --provider cloudflare",
+                    oauth_provider="cloudflare",
                     credential_slot="cloudflare",
+                )
+        if "domain" in needed or "email" in needed:
+            if cf_dns:
+                clear("token:cloudflare_dns", "credential", "cloudflare", "Cloudflare DNS API token ready")
+            elif cf_oauth:
+                block(
+                    "token:cloudflare_dns", "credential", "cloudflare",
+                    "Enroll Cloudflare DNS API token",
+                    "Needed for custom domain DNS records and email routing. Reconnecting Cloudflare OAuth auto-mints it.",
+                    "env-orchestrator connect --global --provider cloudflare",
+                    oauth_provider="cloudflare",
+                    credential_slot="cloudflare_dns",
                 )
         connector_states.append({
             "connector": "cloudflare",
             "oauth_connected": cf_oauth,
-            "ready": cf_oauth or cf_pages,
+            "ready": (cf_oauth or cf_pages) and (cf_dns if ("domain" in needed or "email" in needed) else True),
             "bootstrapped": {
                 "pages": cf_pages, "registrar": cf_reg, "dns": cf_dns, "workers": cf_workers,
             },

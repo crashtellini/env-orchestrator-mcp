@@ -1,15 +1,18 @@
 """Local owner enrollment and stdio MCP entry point; no CLI needed for normal agent operations."""
 import argparse
+from decimal import Decimal, InvalidOperation
 import getpass
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import secrets
 from .policy import load_manifest, PROJECT, valid_env, PolicyError
 from .vault import Vault, VaultError, private_dir, check_private_file, mac_keychain_key
 from .server import build_server
-from .onboarding import draft, write_amendment, codex_config
+from .global_server import build_global_server
+from .onboarding import draft, write_amendment, codex_config, global_mcp_config
 from .dashboard import run_dashboard
 from .local_gateway import serve as serve_gateway, config as gateway_config
 from .downstream import validate_token, PROFILES
@@ -20,6 +23,15 @@ from .registrar import DomainWorkflow, credential_names, validate_credentials, v
 from .launch import ProductionLaunch, credential_spec, validate_launch_credential, VALUE_ENV, CREDENTIAL_ENV
 from .oauth import connect_provider, connect_global_provider
 from .oneshot import check_oneshot_readiness, PRESETS
+from .pages_direct import (
+    DEFAULT_MAX_DOMAIN_CENTS,
+    DEFAULT_SESSION_TTL,
+    approve_oneshot_session,
+    get_oneshot_session,
+    oneshot_approval_phrase,
+    quote_global_domain,
+    revoke_oneshot_session,
+)
 from .dashboard import GLOBAL_CREDENTIAL_SLOTS
 from .vault import GLOBAL_PROJECT
 
@@ -31,6 +43,16 @@ def prompt_secret(label: str) -> str:
 def owner_input(label):
     print(label, end="", file=sys.stderr, flush=True)
     return input()
+
+
+def _usd_to_cents(raw: str) -> int:
+    try:
+        val = Decimal(raw.strip().lstrip("$")) * 100
+        if val != int(val) or val <= 0:
+            raise ValueError
+        return int(val)
+    except (InvalidOperation, ValueError):
+        raise PolicyError("Invalid USD price cap (example: 15 or 12.50)") from None
 
 
 def main():
@@ -82,7 +104,12 @@ def main():
     enroll.add_argument("manifest", type=Path)
     for cmd in ("enroll-token", "enroll-value", "serve", "mcp-config", "enroll-mcp-token", "gateway-token", "gateway-config", "recover-generated-value", "enroll-infisical"):
         p = sub.add_parser(cmd)
-        p.add_argument("project")
+        if cmd in {"serve", "mcp-config"}:
+            p.add_argument("project", nargs="?")
+            p.add_argument("--global", dest="global_scope", action="store_true",
+                           help="Run or configure the workspace-wide global MCP server for one-shot webapps")
+        else:
+            p.add_argument("project")
         if cmd == "enroll-token":
             p.add_argument("--provider", choices=["vercel", "supabase", "github", "cloudflare", "cloudflare_pages", "supabase_edge"], default="vercel")
         if cmd == "enroll-mcp-token":
@@ -119,11 +146,31 @@ def main():
     connect.add_argument("--no-browser", action="store_true")
     oneshot = sub.add_parser("oneshot", help="Describe a webapp to decide architecture, OAuth connectors, and clear all blockers upfront")
     oneshot.add_argument("description", nargs="?", help="Plain-English description of the webapp you want to build")
+    oneshot.add_argument("--slug", help="Target project slug to approve upfront for zero-interruption live deployment")
+    oneshot.add_argument("--domain", help="Custom domain to wire live (e.g. mysite.com — avoids leaving site on *.pages.dev)")
+    oneshot.add_argument("--buy-domain", action="store_true", help="Authorize purchasing --domain upfront within --max-price")
+    oneshot.add_argument("--max-price", help="Custom max domain price cap in USD for registration and renewal (e.g. 15.00)")
+    oneshot.add_argument("--registrar", choices=["cloudflare", "porkbun"], default="cloudflare")
+    oneshot.add_argument("--domain-mode", choices=["live", "sandbox"], default="live")
+    oneshot.add_argument("--allow-email", action="store_true", help="Include custom-domain email routing in upfront one-shot approval")
+    oneshot.add_argument("--ttl", type=int, default=DEFAULT_SESSION_TTL, help="Upfront session grant TTL in seconds (default 7200)")
     oneshot.add_argument("--project", help="Optional registered project slug to include in blocker checks")
     oneshot.add_argument("--connectors", help="Comma-separated connector overrides (cloudflare,vercel,supabase,stripe,github,domain,email,workers)")
     oneshot.add_argument("--preset", choices=sorted(PRESETS), help="Optional stack preset")
     oneshot.add_argument("--check", action="store_true", help="Print JSON readiness report without interactive prompts")
     oneshot.add_argument("--no-browser", action="store_true")
+    app_oneshot = sub.add_parser("approve-oneshot", help="Locally approve an upfront time-bounded one-shot deploy session for a project slug")
+    app_oneshot.add_argument("slug")
+    app_oneshot.add_argument("--domain", help="Custom domain to purchase (with --buy-domain) and wire live")
+    app_oneshot.add_argument("--buy-domain", action="store_true", help="Authorize purchasing --domain within --max-price")
+    app_oneshot.add_argument("--max-price", default="15.00", help="Custom max domain price cap in USD (default 15.00)")
+    app_oneshot.add_argument("--registrar", choices=["cloudflare", "porkbun"], default="cloudflare")
+    app_oneshot.add_argument("--domain-mode", choices=["live", "sandbox"], default="live")
+    app_oneshot.add_argument("--allow-email", action="store_true", help="Authorize custom-domain email routing setup")
+    app_oneshot.add_argument("--account-id", help="Optional pinned Cloudflare account ID")
+    app_oneshot.add_argument("--ttl", type=int, default=DEFAULT_SESSION_TTL)
+    rev_oneshot = sub.add_parser("revoke-oneshot", help="Immediately revoke an active one-shot deploy session")
+    rev_oneshot.add_argument("slug")
     args = parser.parse_args()
     try:
         if args.command == "draft":
@@ -157,6 +204,53 @@ def main():
             return
         if args.command == "dashboard":
             run_dashboard(Vault(state, mac_keychain_key(state)), args.port)
+            return
+        if args.command == "mcp-config" and args.global_scope:
+            print(global_mcp_config(state))
+            return
+        if args.command == "serve" and args.global_scope:
+            vault = Vault(state, mac_keychain_key(state))
+            build_global_server(vault, registry).run(transport="stdio")
+            return
+        if args.command == "approve-oneshot":
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                raise PolicyError("Local interactive approval required")
+            init_needed = not (state / "vault.sqlite3").exists()
+            vault = Vault(state, mac_keychain_key(state, initialize=init_needed), initialize=init_needed)
+            max_cents = _usd_to_cents(args.max_price) if args.buy_domain else None
+            expected = oneshot_approval_phrase(
+                args.slug, custom_domain=args.domain,
+                allow_purchase_domain=args.buy_domain, max_domain_cents=max_cents,
+            )
+            summary = f"Authorize agent to create/deploy Cloudflare Pages site '{args.slug}'"
+            if args.domain:
+                if args.buy_domain:
+                    summary += f", PURCHASE '{args.domain}' via {args.registrar} ({args.domain_mode}, cap ${max_cents / 100:.2f}/yr), and wire it live"
+                else:
+                    summary += f" and wire custom domain '{args.domain}'"
+            print(f"{summary} for {args.ttl}s.", file=sys.stderr)
+            if args.buy_domain:
+                if args.registrar == "cloudflare":
+                    print("  Verify payment card on file: https://dash.cloudflare.com/?to=/:account/billing/payment-info", file=sys.stderr)
+                    print("  Registrar terms: https://www.cloudflare.com/domain-registration-agreement/", file=sys.stderr)
+                else:
+                    print("  Verify account credit: https://porkbun.com/account/billing", file=sys.stderr)
+                    print("  Registrar terms: https://porkbun.com/legal", file=sys.stderr)
+            if owner_input(f"Type {expected} to approve: ") != expected:
+                raise PolicyError("Owner confirmation required")
+            grant = approve_oneshot_session(
+                vault, args.slug, ttl_seconds=args.ttl,
+                custom_domain=args.domain, allow_purchase_domain=args.buy_domain,
+                max_domain_cents=max_cents, registrar=args.registrar,
+                domain_mode=args.domain_mode, allow_email=args.allow_email,
+                account_id=args.account_id,
+            )
+            print(json.dumps(grant, indent=2))
+            return
+        if args.command == "revoke-oneshot":
+            vault = Vault(state, mac_keychain_key(state))
+            removed = revoke_oneshot_session(vault, args.slug)
+            print(json.dumps({"slug": args.slug, "revoked": removed}, indent=2))
             return
         if args.command == "connect" and args.global_scope:
             if not sys.stdin.isatty():
@@ -212,9 +306,8 @@ def main():
                 report = check_oneshot_readiness(vault, project=project, description=desc,
                                                  connectors=connectors, preset=args.preset)
                 if report["ready"]:
-                    print("\n[READY] All connectors and prerequisites cleared. You can write and deploy now!", file=sys.stderr)
-                    print(json.dumps(report, indent=2))
-                    return
+                    print("\n[READY] All connectors and prerequisites cleared.", file=sys.stderr)
+                    break
                 progressed = False
                 for blocker in report["blockers"]:
                     b_id = blocker["id"]
@@ -235,6 +328,32 @@ def main():
                     elif cat == "credential" and blocker.get("credential_slot") and b_id not in attempted_oauth:
                         slot = blocker["credential_slot"]
                         attempted_oauth.add(b_id)
+                        if slot == "github":
+                            gh_tok = None
+                            try:
+                                proc = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=5)
+                                if proc.returncode == 0 and proc.stdout.strip():
+                                    gh_tok = proc.stdout.strip()
+                            except (OSError, subprocess.SubprocessError):
+                                gh_tok = None
+                            if gh_tok:
+                                ans = owner_input(f"\n[Blocker] {blocker['title']}\n  {blocker['reason']}\n  Import token from your signed-in `gh` CLI into the encrypted _global vault? [Y/n]: ").strip().lower()
+                                if ans in ("", "y", "yes"):
+                                    validate_bearer_token(gh_tok)
+                                    vault._write(GLOBAL_PROJECT, "provider", "GITHUB_TOKEN", gh_tok, replace=True)
+                                    print("  Imported GITHUB_TOKEN into encrypted _global vault.", file=sys.stderr)
+                                    progressed = True
+                                    break
+                        if blocker.get("oauth_provider") == "cloudflare":
+                            ans = owner_input(f"\n[Blocker] {blocker['title']}\n  {blocker['reason']}\n  Reconnect Cloudflare OAuth in browser to auto-mint it now? [Y/n]: ").strip().lower()
+                            if ans in ("", "y", "yes"):
+                                res = connect_global_provider(
+                                    vault, "cloudflare", open_browser=not args.no_browser,
+                                    on_url=lambda url: print(f"  Open to authorize cloudflare: {url}", file=sys.stderr, flush=True),
+                                )
+                                print("  Reconnected cloudflare!" + (f" Auto-minted: {', '.join(res['bootstrapped'])}" if res.get("bootstrapped") else ""), file=sys.stderr)
+                                progressed = True
+                                break
                         if slot in GLOBAL_CREDENTIAL_SLOTS:
                             ans = owner_input(f"\n[Blocker] {blocker['title']}\n  {blocker['reason']}\n  Enroll {slot} now? [Y/n]: ").strip().lower()
                             if ans in ("", "y", "yes"):
@@ -285,6 +404,60 @@ def main():
                     break
             report = check_oneshot_readiness(vault, project=project, description=desc,
                                              connectors=connectors, preset=args.preset)
+            target_slug = args.slug or (project.slug if project is not None else None)
+            if report["ready"] and target_slug and not get_oneshot_session(vault, target_slug):
+                target_domain = args.domain
+                buy_domain = args.buy_domain
+                max_cents = _usd_to_cents(args.max_price) if args.max_price else None
+                if not target_domain and report["architecture"].get("domain"):
+                    entered = owner_input("\n[Custom Domain] Enter domain to launch on (e.g. mysite.com, or Enter to skip): ").strip().lower()
+                    if entered:
+                        target_domain = entered
+                if target_domain and not buy_domain:
+                    ans = owner_input(f"  Should the agent PURCHASE '{target_domain}' automatically if not owned? [Y/n]: ").strip().lower()
+                    if ans in ("", "y", "yes"):
+                        buy_domain = True
+                if buy_domain:
+                    if max_cents is None:
+                        cap_in = owner_input(f"  Custom max domain price cap in USD (reg & renewal) [{DEFAULT_MAX_DOMAIN_CENTS / 100:.2f}]: ").strip()
+                        max_cents = _usd_to_cents(cap_in) if cap_in else DEFAULT_MAX_DOMAIN_CENTS
+                    try:
+                        q = quote_global_domain(
+                            vault, target_domain, registrar=args.registrar,
+                            max_domain_cents=max_cents, mode=args.domain_mode,
+                        )
+                        if q.get("registration_cents"):
+                            print(f"  Live quote ({q['registrar']}, {q['state']}): ${q['registration_cents']/100:.2f}/yr "
+                                  f"(renewal ${q['renewal_cents']/100:.2f}/yr, cap ${max_cents/100:.2f}/yr)", file=sys.stderr)
+                        else:
+                            print(f"  Live quote ({q['registrar']}): {q.get('state')}", file=sys.stderr)
+                    except (PolicyError, ProviderError, VaultError):
+                        pass
+                    if args.registrar == "cloudflare":
+                        print("  Payment check — confirm card on file: https://dash.cloudflare.com/?to=/:account/billing/payment-info", file=sys.stderr)
+                        print("  Terms: https://www.cloudflare.com/domain-registration-agreement/", file=sys.stderr)
+                    else:
+                        print("  Payment check — confirm Porkbun credit: https://porkbun.com/account/billing", file=sys.stderr)
+                        print("  Terms: https://porkbun.com/legal", file=sys.stderr)
+                expected = oneshot_approval_phrase(
+                    target_slug, custom_domain=target_domain,
+                    allow_purchase_domain=buy_domain, max_domain_cents=max_cents,
+                )
+                print(f"\n[Upfront Approval] Authorize agent to create & deploy '{target_slug}'"
+                      + (f", purchase '{target_domain}' (max ${max_cents/100:.2f}/yr), and wire it live" if buy_domain
+                         else (f" and wire '{target_domain}'" if target_domain else ""))
+                      + f" for {args.ttl}s without stopping mid-flight.", file=sys.stderr)
+                if owner_input(f"  Type {expected} (or press Enter to skip): ").strip() == expected:
+                    grant = approve_oneshot_session(
+                        vault, target_slug, ttl_seconds=args.ttl,
+                        custom_domain=target_domain, allow_purchase_domain=buy_domain,
+                        max_domain_cents=max_cents, registrar=args.registrar,
+                        domain_mode=args.domain_mode,
+                        allow_email=args.allow_email or bool(report["architecture"].get("email")),
+                    )
+                    report["session_approved"] = True
+                    report["session"] = grant
+                    print(f"  Approved one-shot session for '{target_slug}'!", file=sys.stderr)
             print(json.dumps(report, indent=2))
             raise SystemExit(0 if report["ready"] else 1)
         if args.command == "amend":

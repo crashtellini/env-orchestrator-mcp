@@ -11,10 +11,98 @@ verify a Vercel preview build from an explicitly enrolled GitHub branch.
 
 **v0.9.0 · Pre-1.0 · macOS owner setup · Network-free tests**
 
+## One-Shot Webapp Quick Start (Prompt → Live Site)
+
+Env Orchestrator lets a coding agent take a new webapp from **one prompt to a live HTTPS site** without stopping mid-flight for credentials or dashboard clicks. You authenticate and approve **once at project startup**, then let the agent write, build, and deploy autonomously.
+
+### 1. Install (once)
+
+Python 3.11+ on macOS (Keychain-backed AES-256-GCM vault):
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+### 2. Connect the permanent global MCP server (once)
+
+Register **one** workspace-wide MCP server entry in your coding agent—no per-project manifest or agent restart needed for new webapps.
+
+Generate the Codex TOML config:
+
+```sh
+env-orchestrator mcp-config --global
+```
+
+Or add standard stdio MCP JSON (`mcpServers`):
+
+```json
+{
+  "mcpServers": {
+    "env-orchestrator": {
+      "command": "/absolute/path/.venv/bin/env-orchestrator",
+      "args": ["serve", "--global"]
+    }
+  }
+}
+```
+
+### 3. Describe your project, OAuth, set your domain price cap, and approve once at startup
+
+Run one command (or use `env-orchestrator dashboard` in your browser):
+
+```sh
+env-orchestrator oneshot "SaaS store with Stripe checkout, Supabase auth, custom domain, and support email" \
+  --slug my-site \
+  --domain mysite.com \
+  --buy-domain \
+  --max-price 15.00 \
+  --allow-email
+```
+
+Everything that needs your input happens **once at project startup**:
+1. Initializes your encrypted local vault (`~/.env-orchestrator/`) if needed.
+2. **Decides the recommended architecture** (hosting, database/auth, payments, GitHub, custom domain, email, Workers) from your plain-English description.
+3. **Opens Browser OAuth** for each required connector into the shared `_global` profile (Cloudflare OAuth automatically mints scoped `CLOUDFLARE_PAGES_TOKEN`, `CLOUDFLARE_REGISTRAR_TOKEN`, `CLOUDFLARE_DNS_TOKEN`, and `CLOUDFLARE_TOKEN`; GitHub offers a 1-step owner-approved import from your signed-in `gh` CLI).
+4. **Clears payment & account blockers upfront** (ICANN registrant contact, Resend API key, direct link to confirm your Cloudflare billing card or Porkbun balance, live domain quote preview).
+5. **Records one upfront time-bounded approval with your custom domain price cap** (`APPROVE ONESHOT my-site BUY mysite.com MAX $15.00`, default 2h TTL, revocable anytime via `env-orchestrator revoke-oneshot my-site`). Both registration and renewal prices are strictly enforced against your custom cap, and a durable one-shot vault ledger guarantees a domain is never double-purchased on retry.
+
+Useful standalone commands:
+
+```sh
+env-orchestrator oneshot "A static landing page" --check
+env-orchestrator connect --global --provider cloudflare
+env-orchestrator approve-oneshot my-site --domain mysite.com --buy-domain --max-price 15.00 --allow-email
+env-orchestrator revoke-oneshot my-site
+```
+
+### 4. Prompt your coding agent to build, buy the domain, and deploy live
+
+Tell your agent: **"Build and deploy `my-site` live on `mysite.com`."**
+
+The agent uses the global MCP tools automatically—wiring your site directly to `https://mysite.com` (not leaving it on `*.pages.dev`):
+
+| Global MCP Tool | Behavior |
+| --- | --- |
+| `plan_oneshot(description?, connectors?, preset?, slug?)` | Decides architecture, required OAuth connectors, blockers, and session grant status upfront |
+| `quote_domain(domain, registrar?, max_domain_cents?, mode?)` | Checks live availability and exact 1-year registration/renewal pricing against your custom price cap; no purchase |
+| `deploy_live_site(slug, directory, domain?, forward_email_to?)` | **One-call live launch:** creates the Cloudflare Pages project, uploads the built output (no Wrangler; skips `.env*`/secrets), **purchases the upfront-approved domain within your price cap** (once, never retried blindly), attaches the custom domain + missing proxied CNAME DNS + optional email routing, and verifies live HTTPS at `https://<domain>` |
+| `global_status()` | Shows connected OAuth providers, enrolled `_global` credential slots (names only), ICANN contact, and active sessions |
+| `list_projects()` | Lists registered projects and active one-shot sessions |
+| `check_oneshot_session(slug)` | Checks whether an active upfront deploy grant exists for `slug` |
+| `bootstrap_pages_site(slug, directory, ...)` | Uploads a build to Cloudflare Pages only (without attaching a custom domain) |
+| `attach_custom_domain(slug, domain, forward_email_to?)` | Purchases (if upfront-approved within price cap) and wires a custom domain + DNS + optional email to an existing Pages project |
+
 ## What works today
 
 | Capability | Status |
 | --- | --- |
+| One-shot webapp architecture planner & blocker resolver (`oneshot` CLI + `plan_oneshot` MCP) | Implemented |
+| Workspace-wide global MCP server (`serve --global`) with upfront time-bounded session grants | Implemented |
+| Direct Cloudflare Pages project creation, Direct Upload, upfront-capped domain purchase & custom-domain wiring | Implemented; mock-tested |
+| Local browser OAuth 2.1 (PKCE/DCR), GitHub Device Flow, `_global` shared profile, Cloudflare token auto-minting | Implemented; mock-tested |
+| Autonomous custom-domain email (Cloudflare Email Routing, DMARC, Resend DKIM, Gmail Send-As) | Implemented; mock-tested |
 | Project-scoped MCP server (stdio) | Implemented |
 | Multi-project FastAPI MCP gateway (loopback Streamable HTTP) | Implemented; authenticated protocol tests |
 | Downstream hosted MCP connectivity | Stripe, GitHub, Supabase, Vercel, Cloudflare; fixed profiles |
@@ -203,6 +291,7 @@ cannot be switched by a tool call. Agent tools:
 
 | Tool | Behavior |
 | --- | --- |
+| `plan_oneshot(description?, connectors?, preset?)` | Decide architecture, required OAuth connectors, and every remaining blocker upfront |
 | `project_status` | Project metadata and approved variable names |
 | `discover_environment()` | Discover static names in an enrolled local repository |
 | `plan_provision()` | Read-only check of exact preapproved project name |
@@ -217,6 +306,7 @@ cannot be switched by a tool call. Agent tools:
 | `deploy_preview()` | Request preview build once per resolved commit, after environment checks |
 | `verify_deployment()` | Poll recorded deployment; optional safe HTTP health check |
 | `orchestrate_preview()` | Preflight, reconcile, deploy, and report/poll the receipt |
+| `setup_domain_email(domain, forward_to, ...)` | Configure Cloudflare Email Routing, DMARC, Resend DKIM, and optional Gmail Send-As |
 
 Ask your coding agent: **Inspect the preview environment, reconcile any missing
 variables and report what is still blocked.** A local value enrolled for another
@@ -401,15 +491,16 @@ env-orchestrator dashboard
 ```
 
 Open the authenticated localhost URL printed by the command. The dashboard
-binds only to 127.0.0.1 and uses a short-lived process capability in the URL
+binds only to `127.0.0.1` and uses a short-lived process capability in the URL
 fragment; the token is removed from the browser location and sent in an
-authorization header. It displays local registered projects, declared
-variables, per-environment local availability, credential enrollment, recent
-operation receipts, audit actions and copyable Codex MCP config. It never
-decrypts values or executes remote mutations. Local owner registration,
-amendment and token enrollment remain interactive terminal operations. The
-dashboard is a read-only management inventory, not a live provider-health
-monitor or remote service.
+`Authorization` header (with strict `Host`/`Origin` enforcement).
+
+From the dashboard you can:
+- **Plan a one-shot webapp:** describe your project, view the recommended architecture and remaining blockers, launch 1-click **Browser OAuth** into `_global`, and approve or revoke time-bounded upfront one-shot deploy sessions.
+- **Manage `_global` account profile:** connect OAuth providers, enroll shared API tokens, save your global ICANN registrant contact, and copy the permanent `serve --global` MCP config.
+- **Inspect projects & approvals:** view registered projects, declared variables, credential enrollment, live registrar quotes/approvals, operation receipts, audit logs, and per-project Codex MCP config.
+
+Secrets flow directly into the encrypted Keychain-backed vault and are never decrypted back to the browser or returned to agents.
 
 ## Offline demo
 

@@ -112,3 +112,9 @@ def codex_config(project, state):
     name = "env-" + project.slug
     args = ["-m", "env_orchestrator", "--state", str(state.resolve()), "serve", project.slug]
     return f"[mcp_servers.{name}]\ncommand = {json.dumps(sys.executable)}\nargs = {json.dumps(args)}\n"
+
+
+def global_mcp_config(state):
+    """One permanent MCP server config block covering all one-shot webapps."""
+    args = ["-m", "env_orchestrator", "--state", str(state.resolve()), "serve", "--global"]
+    return f"[mcp_servers.env-orchestrator]\ncommand = {json.dumps(sys.executable)}\nargs = {json.dumps(args)}\n"
