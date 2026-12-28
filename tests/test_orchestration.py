@@ -134,7 +134,7 @@ class OrchestrationTests(unittest.TestCase):
     def test_mcp_exposes_no_secret_retrieval(self):
         server = build_server(self.project,self.vault)
         tool_names = [t.name for t in asyncio.run(server.list_tools())]
-        self.assertEqual(set(tool_names), {"project_status","plan_environment","sync_environment","discover_environment","plan_provision","provision_project","plan_all","sync_all","plan_deployment","deploy_preview","verify_deployment","orchestrate_preview","downstream_status","discover_downstream","run_downstream_action","run_downstream_workflow","plan_requested_variables","ensure_environment","environment_readiness","quote_domains","register_domain","domain_status","orchestrate_launch_preview","plan_launch","launch_production"})
+        self.assertEqual(set(tool_names), {"project_status","plan_environment","sync_environment","discover_environment","plan_provision","provision_project","plan_all","sync_all","plan_deployment","deploy_preview","verify_deployment","orchestrate_preview","downstream_status","discover_downstream","run_downstream_action","run_downstream_workflow","plan_requested_variables","ensure_environment","environment_readiness","quote_domains","register_domain","domain_status","orchestrate_launch_preview","plan_launch","launch_production","setup_domain_email"})
     def test_mcp_sync_end_to_end(self):
         self.vault._write("test-app","preview","API_KEY","private-sentinel")
         def factory():
