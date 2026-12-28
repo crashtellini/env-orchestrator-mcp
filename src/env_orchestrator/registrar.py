@@ -1,4 +1,5 @@
 """Fixed-host domain registration, with a local-owner price-specific approval."""
+import asyncio
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -9,8 +10,10 @@ import uuid
 
 import httpx
 
+from .downstream import PROFILES, native_session, result_object
+from .oauth import refresh_if_needed
 from .policy import ACCOUNT_ID, PolicyError, _only
-from .providers import ProviderError
+from .providers import ProviderError, validate_bearer_token
 from .vault import VaultError
 
 REGISTRARS = frozenset({"porkbun", "cloudflare"})
@@ -107,9 +110,48 @@ def cents(value):
     return int(amount)
 
 
+def validate_registrant_contact(contact):
+    if not isinstance(contact, dict):
+        raise PolicyError("Invalid registrant contact")
+    email = contact.get("email")
+    phone = contact.get("phone")
+    if isinstance(phone, str):
+        digits = re.sub(r"[^0-9]", "", phone)
+        if not re.fullmatch(r"\+[0-9]{1,3}\.[0-9]{4,14}", phone.strip()):
+            if len(digits) == 10:
+                phone = f"+1.{digits}"
+            elif len(digits) == 11 and digits.startswith("1"):
+                phone = f"+1.{digits[1:]}"
+    postal = contact.get("postal_info")
+    address = postal.get("address") if isinstance(postal, dict) else None
+    name = postal.get("name") if isinstance(postal, dict) else None
+    if (not isinstance(email, str) or "@" not in email or len(email) > 254
+            or not isinstance(phone, str) or not re.fullmatch(r"\+[0-9]{1,3}\.[0-9]{4,14}", phone)
+            or not isinstance(name, str) or not 1 <= len(name.strip()) <= 128
+            or not isinstance(address, dict)):
+        raise PolicyError("Registrant contact requires name, email, E.164 phone (+1.5555555555), and address")
+    for field in ("street", "city", "state", "postal_code", "country_code"):
+        val = address.get(field)
+        if not isinstance(val, str) or not 1 <= len(val.strip()) <= 128:
+            raise PolicyError(f"Registrant address missing {field}")
+    if not re.fullmatch(r"[A-Z]{2}", address["country_code"]):
+        raise PolicyError("Country code must be 2-letter uppercase ISO code (e.g. US)")
+    return {
+        "email": email.strip(),
+        "phone": phone.strip(),
+        "postal_info": {
+            "name": name.strip(),
+            **({"organization": postal["organization"].strip()}
+               if isinstance(postal.get("organization"), str) and postal["organization"].strip() else {}),
+            "address": {k: address[k].strip() for k in ("street", "city", "state", "postal_code", "country_code")},
+        },
+    }
+
+
 class Registrar:
-    def __init__(self, policy, registrar, credential, transport=None):
+    def __init__(self, policy, registrar, credential, transport=None, *, registrant_contact=None):
         self.policy, self.registrar = policy, registrar
+        self.registrant_contact = validate_registrant_contact(registrant_contact) if registrant_contact else None
         headers = validate_credentials(policy, registrar, credential)
         self.fingerprint = hashlib.sha256(json.dumps(
             [policy.manifest(), registrar, headers], sort_keys=True).encode()).hexdigest()
@@ -197,8 +239,11 @@ class Registrar:
             if result.get("domain") != domain or result.get("cost") != quote["registration_cents"]:
                 raise ProviderError("Registration receipt not verified")
         else:
-            self.request("POST", "/registrations", json={"domain_name": domain, "years": 1,
-                         "auto_renew": False, "privacy_mode": "redaction"})
+            payload = {"domain_name": domain, "years": 1,
+                       "auto_renew": False, "privacy_mode": "redaction"}
+            if self.registrant_contact:
+                payload["contacts"] = {"registrant": self.registrant_contact}
+            self.request("POST", "/registrations", json=payload)
         # Do not treat acceptance/order IDs as registration confirmation.
         return self.status(domain)
 
@@ -233,25 +278,104 @@ class Registrar:
         raise ProviderError("Registration state not verified")
 
 
+class CloudflareMCPRegistrar(Registrar):
+    """Uses the owner's OAuth-connected Cloudflare MCP session for registrar calls."""
+    def __init__(self, policy, token, session_factory=None, *, registrant_contact=None):
+        self.policy, self.registrar = policy, "cloudflare"
+        self.registrant_contact = validate_registrant_contact(registrant_contact) if registrant_contact else None
+        validate_bearer_token(token)
+        self._token = token
+        self._session_factory = session_factory or native_session
+        self.fingerprint = hashlib.sha256(json.dumps(
+            [policy.manifest(), "cloudflare_mcp_oauth", token], sort_keys=True).encode()).hexdigest()
+        self.api_prefix = (f"/accounts/{policy.cloudflare_account}/registrar"
+                           + ("-sandbox" if policy.mode == "sandbox" else ""))
+        self.client = None
+
+    def close(self):
+        pass
+
+    def preflight(self, domain, quote):
+        self.policy.check(self.registrar, domain)
+        # Cloudflare's hosted MCP server blocks paid POST /registrar/registrations.
+        return False
+
+    def purchase(self, domain, quote, operation_id):
+        raise PolicyError(
+            "Cloudflare hosted MCP blocks paid domain registrations; "
+            "enroll a direct Cloudflare Registrar API token or Porkbun API keys"
+        )
+
+    def request(self, method, path, **kwargs):
+        if method not in ("GET", "POST") or not re.fullmatch(r"/[A-Za-z0-9./_-]{1,200}", path):
+            raise ProviderError("Invalid registrar request")
+        body = kwargs.get("json")
+        req_obj = {"method": method, "path": self.api_prefix + path}
+        if body is not None:
+            req_obj["body"] = body
+        code = f"async () => await cloudflare.request({json.dumps(req_obj, separators=(',', ':'))})"
+
+        async def _call():
+            async with asyncio.timeout(45), self._session_factory(PROFILES["cloudflare"], self._token) as session:
+                res = await session.call_tool("execute", {
+                    "account_id": self.policy.cloudflare_account,
+                    "code": code,
+                })
+                return result_object(res)
+
+        try:
+            data = asyncio.run(_call())
+            if not isinstance(data, dict) or data.get("success") is not True or data.get("errors") or not isinstance(data.get("result"), dict):
+                raise ValueError
+            return data["result"]
+        except (ProviderError, ValueError, TypeError, TimeoutError, Exception):
+            raise ProviderError("Registrar request unavailable or unconfirmed") from None
+
+
 class DomainWorkflow:
     def __init__(self, project, vault, transport=None, clock=time.time):
         self.project, self.vault, self.transport, self.clock = project, vault, transport, clock
+
+    def _has_cloudflare_oauth(self):
+        return (self.transport is None
+                and self.vault.exists_or_global(self.project.slug, "downstream", "cloudflare"))
+
+    def _registrant_contact(self):
+        if not self.vault.exists_or_global(self.project.slug, "registrar", "REGISTRANT_CONTACT"):
+            return None
+        try:
+            return validate_registrant_contact(json.loads(self.vault.read_or_global(self.project.slug, "registrar", "REGISTRANT_CONTACT")))
+        except (VaultError, ValueError, PolicyError):
+            return None
 
     def adapter(self, registrar, domain):
         policy = self.project.domain
         if not policy:
             raise PolicyError("Domain policy not enrolled")
         policy.check(registrar, domain)
-        credential = self.vault._read(self.project.slug, "registrar", credential_names(registrar)[0])
-        return Registrar(policy, registrar, credential, self.transport)
+        contact = self._registrant_contact()
+        cred_name = credential_names(registrar)[0]
+        if self.vault.exists_or_global(self.project.slug, "registrar", cred_name):
+            credential = self.vault.read_or_global(self.project.slug, "registrar", cred_name)
+            return Registrar(policy, registrar, credential, self.transport, registrant_contact=contact)
+        if registrar == "cloudflare" and self._has_cloudflare_oauth():
+            scope_proj = self.project.slug if self.vault.exists(self.project.slug, "downstream", "cloudflare") else "_global"
+            refresh_if_needed(self.vault, scope_proj, "downstream", "cloudflare")
+            token = self.vault._read(scope_proj, "downstream", "cloudflare")
+            return CloudflareMCPRegistrar(policy, token, registrant_contact=contact)
+        credential = self.vault._read(self.project.slug, "registrar", cred_name)
+        return Registrar(policy, registrar, credential, self.transport, registrant_contact=contact)
 
     def enrollment(self):
         policy = self.project.domain
         if not policy:
             return {"state": "not_enrolled"}
         return {"state": "enrolled", **policy.manifest(),
-                "credentials": {r: self.vault.exists(self.project.slug, "registrar", credential_names(r)[0])
-                                for r in policy.registrars}}
+                "registrant_contact_enrolled": self.vault.exists_or_global(self.project.slug, "registrar", "REGISTRANT_CONTACT"),
+                "credentials": {
+                    r: (self.vault.exists_or_global(self.project.slug, "registrar", credential_names(r)[0])
+                        or (r == "cloudflare" and self._has_cloudflare_oauth()))
+                    for r in policy.registrars}}
 
     def quotes(self):
         if not self.project.domain:
