@@ -19,6 +19,7 @@ from .pilot import local_readiness
 from .registrar import DomainWorkflow
 from .launch import ProductionLaunch
 from .oauth import refresh_if_needed
+from .email_setup import orchestrate_domain_email
 
 def build_server(project: Project, vault: Vault, provider_factory=None, source_factory=None, provision_factory=None, destination_factory=None, deployment_factory=None, downstream_factory=None, http_port=None, webhook_factory=None, registrar_transport=None, launch_transports=None, launch_health_probe=None) -> FastMCP:
     options = {}
@@ -214,6 +215,20 @@ def build_server(project: Project, vault: Vault, provider_factory=None, source_f
     def domain_status() -> dict:
         """Check the recorded domain registration and poll pending/uncertain requests without buying again."""
         return domain_call(domains.status)
+
+    @mcp.tool()
+    def setup_domain_email(domain: str, forward_to: str, local_part: str = "support", display_name: str | None = None) -> dict:
+        """Configure Cloudflare Email Routing, DMARC, Resend DKIM, and optional Gmail Send-As for an enrolled domain."""
+        allowed_domains = set(project.domain.candidates if project.domain else ())
+        if project.launch:
+            allowed_domains.add(project.launch.apex)
+        if domain not in allowed_domains:
+            return {"state": "blocked_or_unavailable"}
+        try:
+            return orchestrate_domain_email(project, vault, domain=domain, forward_to=forward_to,
+                                            local_part=local_part, display_name=display_name)
+        except (PolicyError, ProviderError, VaultError):
+            return {"state": "blocked_or_unavailable"}
 
     @mcp.tool()
     def discover_environment() -> dict:
