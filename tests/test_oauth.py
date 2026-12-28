@@ -14,6 +14,7 @@ from env_orchestrator.downstream import validate_token
 from env_orchestrator.oauth import (
     LoopbackCallbackServer,
     OAuthError,
+    bootstrap_cloudflare_tokens,
     connect_provider,
     discover_oauth,
     github_device_login,
@@ -223,6 +224,41 @@ class OAuthTests(unittest.TestCase):
             self.assertEqual(bad_state.status_code, 400)
         with self.assertRaises(OAuthError):
             cb.wait(timeout=1)
+
+    def test_bootstrap_cloudflare_tokens_into_global(self):
+        from contextlib import asynccontextmanager
+        from types import SimpleNamespace
+        from env_orchestrator.vault import GLOBAL_PROJECT
+
+        created_names = []
+
+        class FakeSession:
+            async def call_tool(self, tool, args):
+                code = args["code"]
+                if "/tokens/permission_groups" in code:
+                    data = {"success": True, "result": [
+                        {"id": "grp_pages_w", "name": "Cloudflare Pages Write"},
+                        {"id": "grp_reg_w", "name": "Domain Registrar Write"},
+                    ]}
+                elif "POST" in code and "/tokens" in code:
+                    if "env-orchestrator-pages" in code:
+                        created_names.append("pages")
+                        data = {"success": True, "result": {"id": "t1", "value": "cf_minted_pages_token_12345"}}
+                    else:
+                        created_names.append("registrar")
+                        data = {"success": True, "result": {"id": "t2", "value": "cf_minted_registrar_token_12345"}}
+                else:
+                    data = {"success": False}
+                return SimpleNamespace(isError=False, structuredContent=data, content=[])
+
+        @asynccontextmanager
+        async def factory(url, token):
+            yield FakeSession()
+
+        minted = bootstrap_cloudflare_tokens(self.vault, "cf_oauth_tok_123", "a" * 32, session_factory=factory)
+        self.assertEqual(minted, ["CLOUDFLARE_PAGES_TOKEN", "CLOUDFLARE_REGISTRAR_TOKEN"])
+        self.assertEqual(self.vault._read(GLOBAL_PROJECT, "provider", "CLOUDFLARE_PAGES_TOKEN"), "cf_minted_pages_token_12345")
+        self.assertEqual(self.vault._read(GLOBAL_PROJECT, "registrar", "CLOUDFLARE_REGISTRAR_TOKEN"), "cf_minted_registrar_token_12345")
 
 
 if __name__ == "__main__":
