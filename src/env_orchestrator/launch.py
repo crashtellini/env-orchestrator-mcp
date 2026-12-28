@@ -11,7 +11,7 @@ from .launch_adapters import API, Hosting, DNS, public_https
 from .policy import PolicyError, SUPABASE_SOURCES
 from .providers import ProviderError, validate_runtime_value
 from .registrar import DomainWorkflow
-from .vault import VaultError
+from .vault import GLOBAL_PROJECT, VaultError
 from .supabase import Supabase
 from .infisical import Infisical
 
@@ -56,6 +56,26 @@ def validate_launch_credential(name, value):
         raise PolicyError("Stripe production management credential must be live-mode")
 
 
+def _has_launch_credential(vault, slug, scope, name):
+    if vault.exists(slug, scope, name):
+        return True
+    if scope == "provider":
+        return vault.exists(GLOBAL_PROJECT, "provider", name)
+    if scope == CREDENTIAL_ENV and name == "CLOUDFLARE_DNS_TOKEN":
+        return vault.exists(GLOBAL_PROJECT, "provider", "CLOUDFLARE_DNS_TOKEN")
+    return False
+
+
+def _read_launch_credential(vault, slug, scope, name):
+    if vault.exists(slug, scope, name):
+        return vault._read(slug, scope, name)
+    if scope == "provider":
+        return vault._read(GLOBAL_PROJECT, "provider", name)
+    if scope == CREDENTIAL_ENV and name == "CLOUDFLARE_DNS_TOKEN":
+        return vault._read(GLOBAL_PROJECT, "provider", "CLOUDFLARE_DNS_TOKEN")
+    raise VaultError("Credential not enrolled")
+
+
 class LaunchContext:
     def __init__(self, project, vault, transports=None):
         if not project.launch:
@@ -68,7 +88,7 @@ class LaunchContext:
         scope=credential_spec(self.project).get(name)
         if not scope:
             raise PolicyError("Credential not in production launch policy")
-        result=self.vault._read(self.project.slug,scope,name)
+        result=_read_launch_credential(self.vault,self.project.slug,scope,name)
         if scope==CREDENTIAL_ENV:
             validate_launch_credential(name,result)
         if name in self.bound_credentials and self.bound_credentials[name]!=result:
@@ -180,7 +200,7 @@ class ProductionLaunch:
         l=self.project.launch
         if not l:
             return {"state":"not_enrolled"}
-        credentials={k:self.vault.exists(self.project.slug,scope,k) for k,scope in credential_spec(self.project).items()}
+        credentials={k:_has_launch_credential(self.vault,self.project.slug,scope,k) for k,scope in credential_spec(self.project).items()}
         variables={v.name:{"source":v.source,"canonical_present":self.vault.exists(self.project.slug,VALUE_ENV,v.name)}
                    for v in l.variables}
         approved=False

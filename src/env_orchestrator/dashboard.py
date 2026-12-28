@@ -9,7 +9,16 @@ import threading
 from .downstream import validate_token
 from .oauth import connect_provider, connect_global_provider
 from .oneshot import check_oneshot_readiness
-from .onboarding import codex_config
+from .onboarding import codex_config, global_mcp_config
+from .pages_direct import (
+    DEFAULT_MAX_DOMAIN_CENTS,
+    DEFAULT_SESSION_TTL,
+    approve_oneshot_session,
+    list_oneshot_sessions,
+    oneshot_approval_phrase,
+    quote_global_domain,
+    revoke_oneshot_session,
+)
 from .policy import PROJECT, PolicyError, load_manifest
 from .providers import ProviderError, validate_bearer_token
 from .provision import provisioning_status
@@ -21,7 +30,7 @@ MAX_POST_BYTES = 32768
 ACTION_PATH = re.compile(
     r"^/api/projects/([a-z0-9][a-z0-9-]{0,62})/(credential|oauth/start|domain/quote|domain/approve|domain/contact)$"
 )
-GLOBAL_ACTION_PATH = re.compile(r"^/api/global/(credential|contact|oauth/start|oneshot/plan)$")
+GLOBAL_ACTION_PATH = re.compile(r"^/api/global/(credential|contact|oauth/start|oneshot/plan|oneshot/quote|oneshot/approve|oneshot/revoke)$")
 GLOBAL_OAUTH_PROVIDERS = ("cloudflare", "stripe", "supabase", "vercel")
 GLOBAL_CREDENTIAL_SLOTS = {
     "cloudflare_registrar": ("registrar", "CLOUDFLARE_REGISTRAR_TOKEN"),
@@ -299,10 +308,10 @@ async function startGlobalOAuth(provider, btn, msg){
   }finally{ btn.disabled = false; }
 }
 
-function buildOneshotCard(){
+function buildOneshotCard(g){
   const card = el('article');
-  card.append(el('h2', 'One-Shot Webapp Planner'));
-  card.append(el('p', 'Describe what you want to build. Env Orchestrator decides the architecture, required OAuth connectors, and every blocker upfront so your agent can write and deploy without getting stuck.'));
+  card.append(el('h2', 'One-Shot Webapp Planner & Upfront Approval'));
+  card.append(el('p', 'Describe what you want to build, OAuth any missing connectors, and approve a bounded one-shot session once at startup so your coding agent can build and deploy straight to a live URL without interruptions.'));
   const box = el('div', undefined, 'panel-box');
   const ta = document.createElement('textarea');
   ta.placeholder = 'e.g. A SaaS store with Stripe checkout, Supabase user auth, a custom domain, and support email';
@@ -349,7 +358,126 @@ function buildOneshotCard(){
   });
   row.append(analyzeBtn);
   box.append(ta, row, msg, out);
-  card.append(box);
+
+  // Upfront One-Shot Session Approval section
+  const sessBox = el('div', undefined, 'panel-box');
+  sessBox.append(el('h3', 'Upfront One-Shot Deploy & Domain Purchase Approval (Approve Once at Startup)'));
+  const payRow = el('div', undefined, 'row');
+  const billLink = document.createElement('a');
+  billLink.href = 'https://dash.cloudflare.com/?to=/:account/billing/payment-info';
+  billLink.target = '_blank'; billLink.rel = 'noopener';
+  billLink.textContent = '1. Verify Cloudflare Billing Card on File';
+  billLink.style.color = 'var(--accent)'; billLink.style.fontSize = '13px';
+  const termsLink = document.createElement('a');
+  termsLink.href = 'https://www.cloudflare.com/domain-registration-agreement/';
+  termsLink.target = '_blank'; termsLink.rel = 'noopener';
+  termsLink.textContent = 'Cloudflare Registrar Agreement';
+  termsLink.style.color = 'var(--muted)'; termsLink.style.fontSize = '13px';
+  payRow.append(billLink, termsLink);
+  sessBox.append(payRow);
+
+  const sMsg = el('p', '', 'status-msg');
+  const sRow1 = el('div', undefined, 'row');
+  const slugInp = document.createElement('input'); slugInp.type = 'text'; slugInp.placeholder = 'Project slug (e.g. my-app)';
+  const domInp = document.createElement('input'); domInp.type = 'text'; domInp.placeholder = 'Custom domain (e.g. myapp.com)';
+  const capInp = document.createElement('input'); capInp.type = 'text'; capInp.value = '15.00'; capInp.placeholder = 'Max domain USD (e.g. 15.00)'; capInp.style.maxWidth = '140px';
+  const regSel = document.createElement('select');
+  for(const r of ['cloudflare', 'porkbun']){ const o = document.createElement('option'); o.value = r; o.textContent = r; regSel.append(o); }
+  const buyLbl = document.createElement('label'); buyLbl.style.display = 'inline-flex'; buyLbl.style.alignItems = 'center'; buyLbl.style.gap = '6px'; buyLbl.style.fontSize = '13px';
+  const buyChk = document.createElement('input'); buyChk.type = 'checkbox'; buyChk.checked = true;
+  buyLbl.append(buyChk, document.createTextNode('Auto-purchase domain within cap'));
+  const quoteBtn = el('button', 'Check Domain Price');
+  quoteBtn.addEventListener('click', async () => {
+    const domain = domInp.value.trim().toLowerCase();
+    const maxCents = Math.round(parseFloat(capInp.value || '15') * 100);
+    if(!domain){ sMsg.className = 'status-msg err'; sMsg.textContent = 'Enter a domain first (e.g. myapp.com).'; return; }
+    quoteBtn.disabled = true; sMsg.className = 'status-msg'; sMsg.textContent = 'Checking live registrar quote...';
+    try{
+      const q = await apiPost('/api/global/oneshot/quote', {domain, registrar: regSel.value, max_domain_cents: maxCents});
+      if(q.registration_cents){
+        sMsg.className = 'status-msg' + (q.state === 'eligible' ? '' : ' err');
+        sMsg.textContent = q.domain + ' via ' + q.registrar + ': $' + (q.registration_cents/100).toFixed(2) + '/yr (renewal $' + (q.renewal_cents/100).toFixed(2) + '/yr) — ' + q.state;
+      } else {
+        sMsg.className = 'status-msg err';
+        sMsg.textContent = q.domain + ': ' + (q.state || 'unavailable');
+      }
+    }catch(e){
+      sMsg.className = 'status-msg err'; sMsg.textContent = e.message || 'Quote failed';
+    }finally{ quoteBtn.disabled = false; }
+  });
+  sRow1.append(slugInp, domInp, capInp, regSel, buyLbl, quoteBtn);
+
+  const sRow2 = el('div', undefined, 'row');
+  const confInp = document.createElement('input'); confInp.type = 'text'; confInp.style.minWidth = '380px';
+  const syncPhrase = () => {
+    const s = slugInp.value.trim().toLowerCase() || '<slug>';
+    const d = domInp.value.trim().toLowerCase();
+    const cap = parseFloat(capInp.value || '15');
+    if(buyChk.checked && d && !isNaN(cap) && cap > 0){
+      confInp.placeholder = 'Type: APPROVE ONESHOT ' + s + ' BUY ' + d + ' MAX $' + cap.toFixed(2);
+    } else {
+      confInp.placeholder = 'Type: APPROVE ONESHOT ' + s;
+    }
+  };
+  slugInp.addEventListener('input', syncPhrase); domInp.addEventListener('input', syncPhrase);
+  capInp.addEventListener('input', syncPhrase); buyChk.addEventListener('change', syncPhrase);
+  syncPhrase();
+  const appBtn = el('button', 'Approve 2h One-Shot Session', 'primary');
+  appBtn.addEventListener('click', async () => {
+    const slug = slugInp.value.trim().toLowerCase();
+    const domain = domInp.value.trim().toLowerCase() || null;
+    const buy = Boolean(buyChk.checked && domain);
+    const maxCents = buy ? Math.round(parseFloat(capInp.value || '15') * 100) : null;
+    appBtn.disabled = true; sMsg.className = 'status-msg'; sMsg.textContent = 'Recording upfront approval...';
+    try{
+      await apiPost('/api/global/oneshot/approve', {
+        slug,
+        custom_domain: domain,
+        allow_purchase_domain: buy,
+        max_domain_cents: maxCents,
+        registrar: regSel.value,
+        allow_email: Boolean(domain),
+        confirm: confInp.value.trim(),
+      });
+      confInp.value = '';
+      sMsg.textContent = 'Approved one-shot deploy session for ' + slug + (buy ? ' (including domain purchase up to $' + (maxCents/100).toFixed(2) + ')' : '') + '. Your agent can build and deploy without stopping.';
+      await load();
+    }catch(e){
+      sMsg.className = 'status-msg err'; sMsg.textContent = e.message || 'Approval failed';
+    }finally{ appBtn.disabled = false; }
+  });
+  sRow2.append(confInp, appBtn);
+  sessBox.append(sRow1, sRow2, sMsg);
+  const active = (g && g.active_oneshot_sessions) || [];
+  if(active.length){
+    const listWrap = el('div');
+    for(const s of active){
+      const aRow = el('div', undefined, 'row');
+      const domLabel = s.custom_domain ? (' · ' + s.custom_domain + (s.allow_purchase_domain ? ' [BUY <= $' + (s.max_domain_cents/100).toFixed(2) + ']' : '')) : '';
+      aRow.append(el('span', 'ACTIVE: ' + s.slug + domLabel + ' — expires ' + new Date(s.expires_at * 1000).toLocaleTimeString(), 'chip ok'));
+      const revBtn = el('button', 'Revoke');
+      revBtn.addEventListener('click', async () => {
+        revBtn.disabled = true;
+        try{ await apiPost('/api/global/oneshot/revoke', {slug: s.slug}); await load(); }
+        finally{ revBtn.disabled = false; }
+      });
+      aRow.append(revBtn);
+      listWrap.append(aRow);
+    }
+    sessBox.append(listWrap);
+  }
+  if(g && g.global_mcp_config){
+    const cfg = el('details');
+    cfg.append(el('summary', 'Permanent Global MCP Config (Configure Once for All Webapps)'), el('pre', g.global_mcp_config));
+    const copy = el('button', 'Copy Global MCP Config');
+    copy.addEventListener('click', async () => {
+      try{ await navigator.clipboard.writeText(g.global_mcp_config); copy.textContent = 'Copied'; }
+      catch{ copy.textContent = 'Copy from the code block'; }
+    });
+    cfg.append(copy);
+    sessBox.append(cfg);
+  }
+  card.append(box, sessBox);
   return card;
 }
 
@@ -453,7 +581,7 @@ function render(data){
 const projects=data.projects;$('summary').replaceChildren();$('projects').replaceChildren();
 const metrics=[['Projects',projects.length],['Declared variables',projects.reduce((n,p)=>n+p.variables.length,0)],['Enrolled providers',projects.reduce((n,p)=>n+Object.values(p.credentials).filter(Boolean).length,0)]];
 metrics.forEach(([label,count])=>{let box=el('div',undefined,'metric');box.append(el('strong',String(count)),el('p',label));$('summary').append(box)});
-$('projects').append(buildOneshotCard());
+$('projects').append(buildOneshotCard(data.global));
 if(data.global) $('projects').append(buildGlobalCard(data.global));
 for(const p of projects){
 let card=el('article');card.append(el('h2',p.project),el('p',p.repository+' · '+p.provisioning.state));
@@ -538,6 +666,8 @@ def snapshot(vault):
         "credentials": {slot: vault.exists(GLOBAL_PROJECT, env, key)
                         for slot, (env, key) in GLOBAL_CREDENTIAL_SLOTS.items()},
         "registrant_contact": vault.exists(GLOBAL_PROJECT, "registrar", "REGISTRANT_CONTACT"),
+        "active_oneshot_sessions": list_oneshot_sessions(vault),
+        "global_mcp_config": global_mcp_config(vault.state),
     }
     return {"projects": projects, "invalid_count": invalid, "global": global_profile}
 
@@ -769,6 +899,53 @@ def create_dashboard(vault, port=0, token=None, *, registrar_transport=None, oau
                             connectors=conns if isinstance(conns, list) else None,
                             preset=preset if isinstance(preset, str) else None,
                         )
+                    elif gmatch[1] == "oneshot/quote":
+                        domain = payload.get("domain")
+                        if not isinstance(domain, str):
+                            raise PolicyError("Domain required")
+                        registrar = payload.get("registrar", "cloudflare")
+                        max_cents = payload.get("max_domain_cents", DEFAULT_MAX_DOMAIN_CENTS)
+                        mode = payload.get("domain_mode", "live")
+                        result = quote_global_domain(
+                            vault, domain, registrar=registrar,
+                            max_domain_cents=max_cents, mode=mode,
+                            account_id=payload.get("account_id") or None,
+                            registrar_transport=registrar_transport,
+                        )
+                    elif gmatch[1] == "oneshot/approve":
+                        slug = payload.get("slug")
+                        confirm_text = payload.get("confirm", "")
+                        if not isinstance(slug, str) or not isinstance(confirm_text, str):
+                            raise PolicyError("Invalid one-shot approval request")
+                        custom_domain = payload.get("custom_domain") or None
+                        allow_purchase = bool(payload.get("allow_purchase_domain", False))
+                        max_cents = payload.get("max_domain_cents") if allow_purchase else None
+                        if allow_purchase and max_cents is None:
+                            max_cents = DEFAULT_MAX_DOMAIN_CENTS
+                        expected = oneshot_approval_phrase(
+                            slug, custom_domain=custom_domain,
+                            allow_purchase_domain=allow_purchase,
+                            max_domain_cents=max_cents,
+                        )
+                        if not hmac.compare_digest(confirm_text, expected):
+                            raise PolicyError(f"Confirmation mismatch; type: {expected}")
+                        ttl = payload.get("ttl_seconds", DEFAULT_SESSION_TTL)
+                        result = approve_oneshot_session(
+                            vault, slug,
+                            ttl_seconds=ttl if isinstance(ttl, int) else DEFAULT_SESSION_TTL,
+                            custom_domain=custom_domain,
+                            allow_purchase_domain=allow_purchase,
+                            max_domain_cents=max_cents,
+                            registrar=payload.get("registrar", "cloudflare"),
+                            domain_mode=payload.get("domain_mode", "live"),
+                            allow_email=bool(payload.get("allow_email", False)),
+                            account_id=payload.get("account_id") or None,
+                        )
+                    elif gmatch[1] == "oneshot/revoke":
+                        slug = payload.get("slug")
+                        if not isinstance(slug, str):
+                            raise PolicyError("Invalid project slug")
+                        result = {"slug": slug, "revoked": revoke_oneshot_session(vault, slug)}
                     else:
                         clean = validate_registrant_contact(payload)
                         vault._write(GLOBAL_PROJECT, "registrar", "REGISTRANT_CONTACT",
