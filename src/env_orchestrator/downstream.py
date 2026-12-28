@@ -130,12 +130,16 @@ def parse_downstreams(raw, project):
     return tuple(result)
 
 
-def validate_token(provider, token):
+def validate_token(provider, token, *, oauth=False):
     from .policy import PolicyError
     if not isinstance(token, str) or not 10 <= len(token) <= 8192 or not re.fullmatch(r"[!-~]+", token):
         raise PolicyError("Invalid downstream credential")
-    if provider == "stripe" and not re.fullmatch(r"(?:sk|rk)_test_[A-Za-z0-9_]+", token):
-        raise PolicyError("Stripe requires an explicitly enrolled test-mode agent key")
+    if provider == "stripe":
+        if oauth:
+            if token.startswith(("sk_live_", "rk_live_", "pk_live_")):
+                raise PolicyError("Live Stripe keys are not permitted in preview downstream")
+        elif not re.fullmatch(r"(?:sk|rk)_test_[A-Za-z0-9_]+", token):
+            raise PolicyError("Stripe requires an explicitly enrolled test-mode agent key")
 
 
 def endpoint(project, spec):
@@ -219,8 +223,10 @@ class Gateway:
         if not spec:
             return {"state": "blocked"}
         try:
+            from .oauth import is_oauth_token, refresh_if_needed
+            await asyncio.to_thread(refresh_if_needed, self.vault, self.project.slug, "downstream", provider)
             token = self.vault._read(self.project.slug, "downstream", provider)
-            validate_token(provider, token)
+            validate_token(provider, token, oauth=is_oauth_token(self.vault, self.project.slug, "downstream", provider))
             async with asyncio.timeout(60), self.session_factory(endpoint(self.project, spec), token) as session:
                 catalog = await tools_for(session)
                 # Expose only matches with static known operation names, not arbitrary
@@ -244,8 +250,10 @@ class Gateway:
             return {"state": "complete" if prior[0] == "complete" else "owner_review_required"}
         claimed = False
         try:
+            from .oauth import is_oauth_token, refresh_if_needed
+            await asyncio.to_thread(refresh_if_needed, self.vault, self.project.slug, "downstream", provider)
             token = self.vault._read(self.project.slug, "downstream", provider)
-            validate_token(provider, token)
+            validate_token(provider, token, oauth=is_oauth_token(self.vault, self.project.slug, "downstream", provider))
             args = json.loads(action.args_json)
             if action.operation == "create_webhook":
                 self.project.assert_write("preview")
