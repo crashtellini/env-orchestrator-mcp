@@ -525,7 +525,7 @@ def bootstrap_cloudflare_tokens(vault, token: str, account_id: str | None = None
                 f"async () => {{ const r = await cloudflare.request({{method:'GET',"
                 f"path:'/accounts/{account_id}/tokens/permission_groups'}}); "
                 f"return {{success: r.success, result: (r.result || []).filter("
-                f"g => /registrar|pages|workers scripts/i.test(g.name || '')).map(g => ({{id: g.id, name: g.name}}))}}; }}"
+                f"g => /registrar|pages|workers scripts|dns/i.test(g.name || '')).map(g => ({{id: g.id, name: g.name}}))}}; }}"
             )
             gres = await session.call_tool("execute", {"account_id": account_id, "code": group_code})
             gdata = result_object(gres)
@@ -541,13 +541,19 @@ def bootstrap_cloudflare_tokens(vault, token: str, account_id: str | None = None
                             return g["id"]
                 return None
 
+            acct_res = {f"com.cloudflare.api.account.{account_id}": "*"}
+            zone_res = {"com.cloudflare.api.account.zone.*": "*"}
             specs = [
                 ("provider", "CLOUDFLARE_PAGES_TOKEN", "env-orchestrator-pages",
-                 [r"Pages Write", r"Cloudflare Pages Write"]),
+                 [r"Pages Write", r"Cloudflare Pages Write"], acct_res),
                 ("registrar", "CLOUDFLARE_REGISTRAR_TOKEN", "env-orchestrator-registrar",
-                 [r"Registrar Domains Admin", r"Domain Registrar Write", r"Registrar.*Admin"]),
+                 [r"Registrar Domains Admin", r"Domain Registrar Write", r"Registrar.*Admin"], acct_res),
+                ("provider", "CLOUDFLARE_TOKEN", "env-orchestrator-workers",
+                 [r"Workers Scripts Write"], acct_res),
+                ("provider", "CLOUDFLARE_DNS_TOKEN", "env-orchestrator-dns",
+                 [r"DNS Write", r"Zone DNS Write"], zone_res),
             ]
-            for env, key, label, patterns in specs:
+            for env, key, label, patterns, resources in specs:
                 if vault.exists(GLOBAL_PROJECT, env, key):
                     continue
                 gid = find_group(patterns)
@@ -557,11 +563,14 @@ def bootstrap_cloudflare_tokens(vault, token: str, account_id: str | None = None
                     "name": label,
                     "policies": [{
                         "effect": "allow",
-                        "resources": {f"com.cloudflare.api.account.{account_id}": "*"},
+                        "resources": resources,
                         "permission_groups": [{"id": gid}],
                     }],
                 }
-                created = await cf_call("POST", f"/accounts/{account_id}/tokens", body=payload, acct=account_id)
+                try:
+                    created = await cf_call("POST", f"/accounts/{account_id}/tokens", body=payload, acct=account_id)
+                except OAuthError:
+                    continue
                 val = created.get("value") if isinstance(created, dict) else None
                 if isinstance(val, str):
                     validate_bearer_token(val)
@@ -574,6 +583,85 @@ def bootstrap_cloudflare_tokens(vault, token: str, account_id: str | None = None
         return asyncio.run(_run())
     except Exception:
         return minted
+
+
+def connect_global_provider(vault, provider: str, *, client_id: str | None = None,
+                            scopes: str | None = None, open_browser: bool = True,
+                            on_url=None, on_device_code=None, callback_port: int = 0,
+                            transport=None, sleep=time.sleep, clock=time.time,
+                            account_id: str | None = None) -> dict:
+    """Run local browser OAuth/Device login directly into the _global shared profile."""
+    from .vault import GLOBAL_PROJECT
+    if provider not in PROFILES:
+        raise PolicyError("Unsupported OAuth provider")
+    namespace, key = "downstream", provider
+    allowed = TRUSTED_OAUTH_HOSTS[provider]
+    resource = PROFILES[provider]
+
+    if provider == "github" and client_id:
+        token_data = github_device_login(
+            client_id, scope=scopes or DEFAULT_SCOPES["github"],
+            on_code=on_device_code, open_browser=open_browser,
+            transport=transport, sleep=sleep, clock=clock,
+        )
+        store_oauth_token(vault, GLOBAL_PROJECT, namespace, key,
+                          token_data=token_data, token_endpoint=GITHUB_TOKEN_URL,
+                          client_id=client_id, provider=provider)
+        store_oauth_token(vault, GLOBAL_PROJECT, "provider", "GITHUB_TOKEN",
+                          token_data=token_data, token_endpoint=GITHUB_TOKEN_URL,
+                          client_id=client_id, provider=provider)
+        return {"status": "connected", "project": GLOBAL_PROJECT, "provider": provider,
+                "target": "global", "flow": "device_flow",
+                "refreshable": bool(token_data.get("refresh_token"))}
+
+    meta = discover_oauth(resource, allowed_hosts=allowed, transport=transport)
+    state = secrets.token_urlsafe(32)
+    verifier, challenge = pkce_pair()
+    cb = LoopbackCallbackServer(state, port=callback_port)
+    cb.start()
+    try:
+        cid = client_id
+        if not cid:
+            if not meta.get("registration_endpoint"):
+                raise OAuthError("Provider requires --client-id (no dynamic client registration)")
+            cid = register_client(meta["registration_endpoint"], cb.redirect_uri,
+                                  allowed_hosts=allowed, transport=transport)
+        params = {
+            "response_type": "code",
+            "client_id": cid,
+            "redirect_uri": cb.redirect_uri,
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "resource": resource,
+        }
+        effective_scope = scopes if scopes is not None else DEFAULT_DOWNSTREAM_SCOPES.get(provider)
+        if effective_scope:
+            params["scope"] = effective_scope
+        auth_url = meta["authorization_endpoint"] + "?" + urlencode(params)
+        if on_url:
+            on_url(auth_url)
+        if open_browser:
+            webbrowser.open(auth_url)
+        code = cb.wait()
+    finally:
+        cb.close()
+    token_data = exchange_code(
+        meta["token_endpoint"], client_id=cid, code=code,
+        redirect_uri=cb.redirect_uri, code_verifier=verifier,
+        resource=resource, allowed_hosts=allowed,
+        transport=transport, clock=clock,
+    )
+    store_oauth_token(vault, GLOBAL_PROJECT, namespace, key,
+                      token_data=token_data, token_endpoint=meta["token_endpoint"],
+                      client_id=cid, provider=provider)
+    bootstrapped = []
+    if provider == "cloudflare":
+        bootstrapped = bootstrap_cloudflare_tokens(vault, token_data["access_token"], account_id)
+    return {"status": "connected", "project": GLOBAL_PROJECT, "provider": provider,
+            "target": "global", "flow": "oauth2_pkce_dcr" if not client_id else "oauth2_pkce",
+            "refreshable": bool(token_data.get("refresh_token")),
+            **({"bootstrapped": bootstrapped} if bootstrapped else {})}
 
 
 def connect_provider(project, vault, provider: str, *, target: str = "downstream",

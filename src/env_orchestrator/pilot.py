@@ -178,12 +178,12 @@ def local_readiness(project, vault, environment):
                 state = "local_source_unavailable"
         elif var.source in SUPABASE_SOURCES:
             state = ("provider_candidate" if var.source == "supabase_url" or
-                     vault.exists(project.slug, "provider", "SUPABASE_TOKEN") else "missing_source_credential")
+                     vault.exists_or_global(project.slug, "provider", "SUPABASE_TOKEN") else "missing_source_credential")
         elif var.source == "infisical":
             state = ("provider_candidate" if all(vault.exists(project.slug, "provider", key)
                      for key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET")) else "missing_source_credential")
         elif var.name in exports and environment == "preview":
-            state = ("downstream_candidate" if vault.exists(project.slug, "downstream", exports[var.name])
+            state = ("downstream_candidate" if vault.exists_or_global(project.slug, "downstream", exports[var.name])
                      else "missing_downstream_credential")
         else:
             state = "needs_canonical_value_or_existing_destination"
@@ -197,7 +197,7 @@ def local_readiness(project, vault, environment):
             except (PolicyError, ProviderError, OSError):
                 available = False
         else:
-            available = vault.exists(project.slug, "provider", f"{dest.upper()}_TOKEN")
+            available = vault.exists_or_global(project.slug, "provider", f"{dest.upper()}_TOKEN")
         destinations[dest] = "enrolled_unverified" if available else "missing_or_unavailable"
     return {"project": project.slug, "environment": environment,
             "write_authorized": environment in project.auto_create and environment in WRITABLE,
